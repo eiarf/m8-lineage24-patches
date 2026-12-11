@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yaroslav Zviezda <acroreiser@gmail.com>
+Date: Thu, 10 Dec 2026 19:30:08 +0000
+Subject: [PATCH] mdns: disable SocketNetlinkMonitor
+
+Ported from LineageOS-UL 84e052815af50645e33b7217079c656032b35ba0 for
+Android 17 (rewritten, fixes the cause instead).
+
+The original change made SocketNetlinkMonitor.isSupported() return
+false, which switches mdns off the netlink based address tracking. The
+reason it does not work on old kernels is RtNetlinkAddressMessage:
+parse() returns null when a RTM_NEWADDR/RTM_DELADDR message carries no
+IFA_FLAGS attribute, and IFA_FLAGS only exists since Linux 3.14. On a
+3.4 kernel every address message is therefore dropped.
+
+What changed: parse() now keeps the flags from the ifaddrmsg header
+(which it already read) when IFA_FLAGS is absent, instead of rejecting
+the message. SocketNetlinkMonitor is left enabled.
+
+The same parser is used by IpClientLinkObserver in NetworkStack, whose
+legacy netd callback path no longer exists on Android 17, so this also
+replaces LineageOS-UL android_packages_modules_NetworkStack
+213139ee898fef339f68c364f5b3272e5374ca86 "[UL] Disable parsing netlink
+events from kernel": without it IpClient would never learn the addresses
+of an interface on such a kernel.
+---
+ .../module/util/netlink/RtNetlinkAddressMessage.java | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/staticlibs/device/com/android/net/module/util/netlink/RtNetlinkAddressMessage.java b/staticlibs/device/com/android/net/module/util/netlink/RtNetlinkAddressMessage.java
+index 4846df7880..150d6d4f3a 100644
+--- a/staticlibs/device/com/android/net/module/util/netlink/RtNetlinkAddressMessage.java
++++ b/staticlibs/device/com/android/net/module/util/netlink/RtNetlinkAddressMessage.java
+@@ -134,10 +134,14 @@ public class RtNetlinkAddressMessage extends NetlinkMessage {
+         // and will overwrite the flags set above.
+         byteBuffer.position(baseOffset);
+         nlAttr = StructNlAttr.findNextAttrOfType(IFA_FLAGS, byteBuffer);
+-        if (nlAttr == null) return null;
+-        final Integer value = nlAttr.getValueAsInteger();
+-        if (value == null) return null;
+-        addrMsg.mFlags = value;
++        // Kernels older than 3.14 do not have IFA_FLAGS: they only report the 8 flag bits of
++        // the ifaddrmsg, which were already stored above. Dropping the whole message there
++        // would hide every address change from the users of this parser.
++        if (nlAttr != null) {
++            final Integer value = nlAttr.getValueAsInteger();
++            if (value == null) return null;
++            addrMsg.mFlags = value;
++        }
+ 
+         return addrMsg;
+     }

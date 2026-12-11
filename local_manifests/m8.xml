@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- HTC One M8 (m8) on LineageOS 24.0 / Android 17. Device, kernel, vendor and legacy MSM8974 HALs only ([R12]): no ROM core repo is replaced here; core changes live in patches/. -->
+<manifest>
+  <remote name="m8gh" fetch="https://github.com/" />
+
+  <!-- Device trees + kernel + blobs: forks of TARKZiM lineage-21.0 (XDA thread 4651894), branch lineage-24.0 = the state of this build (vendor blobs unchanged) -->
+  <project path="device/htc/m8" name="eiarf/android_device_htc_m8" remote="m8gh" revision="lineage-24.0" />
+  <project path="device/htc/m8-common" name="eiarf/android_device_htc_m8-common" remote="m8gh" revision="lineage-24.0" />
+  <project path="device/htc/msm8974-common" name="eiarf/android_device_htc_msm8974-common" remote="m8gh" revision="lineage-24.0" />
+  <project path="kernel/htc/msm8974" name="eiarf/android_kernel_htc_msm8974" remote="m8gh" revision="lineage-24.0" />
+  <project path="vendor/htc" name="eiarf/proprietary_vendor_htc" remote="m8gh" revision="lineage-24.0" />
+
+  <!-- lineage.dependencies of msm8974-common (FlipFlap is already in the LOS 24 manifest) -->
+  <project path="hardware/sony/thermanager" name="LineageOS/android_hardware_sony_thermanager" remote="m8gh" revision="lineage-18.1" />
+
+  <!-- Legacy MSM8974 HALs. Bacon recipe rows 10-12 name LineageOS lineage-18.1-caf-msm8974; the LineageOS-UL lineage-21.0-caf-msm8974 branches are the same lineage carried forward to Android 14 -->
+  <project path="hardware/qcom-caf/msm8974/audio" name="LineageOS-UL/android_hardware_qcom_audio" remote="m8gh" revision="lineage-21.0-caf-msm8974" />
+  <project path="hardware/qcom-caf/msm8974/display" name="LineageOS-UL/android_hardware_qcom_display" remote="m8gh" revision="lineage-21.0-caf-msm8974" />
+  <project path="hardware/qcom-caf/msm8974/media" name="LineageOS-UL/android_hardware_qcom_media" remote="m8gh" revision="lineage-21.0-caf-msm8974" />
+
+  <!-- Bacon recipe row 13: QCOM Bluetooth vendor lib -->
+  <project path="hardware/qcom-caf/bt" name="LineageOS/android_hardware_qcom_bt" remote="m8gh" revision="lineage-23.2-caf" />
+  <!-- Bacon recipe row 9: legacy QCOM sepolicy (UL lineage-21.0-legacy = LineageOS lineage-18.1-legacy carried forward) -->
+  <project path="device/qcom/sepolicy-legacy" name="LineageOS-UL/android_device_qcom_sepolicy" remote="m8gh" revision="lineage-21.0-legacy" />
+  <!-- Bacon recipe row 15: legacy dtbTool (same commit ffd4bcb0e as LineageOS lineage-18.1) -->
+  <project path="system/tools/dtbtool" name="LineageOS/android_system_tools_dtbtool" remote="m8gh" revision="lineage-18.1" />
+  <!-- Bacon recipe row 6: GCC 4.9 for the 3.4 kernel -->
+  <project path="prebuilts/gcc/linux-x86/arm/arm-linux-androideabi-4.9" name="LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9" remote="m8gh" revision="lineage-19.1" clone-depth="1" />
+</manifest>

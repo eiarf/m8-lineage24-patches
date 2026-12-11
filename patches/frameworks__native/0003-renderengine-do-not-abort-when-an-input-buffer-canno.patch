@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Muse (for eiarf)" <eiarf@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 11:57:52 +0000
+Subject: [PATCH] renderengine: do not abort when an input buffer cannot be
+ imported as a texture (m8 I31)
+
+Change-Id: Id88368f17d538116cfb274db46dd4a114d474cf4
+---
+ libs/renderengine/skia/AutoBackendTexture.cpp   |  4 ++++
+ libs/renderengine/skia/SkiaRenderEngine.cpp     | 11 +++++++++++
+ .../skia/compat/GaneshBackendTexture.cpp        | 17 +++++++++++++++--
+ 3 files changed, 30 insertions(+), 2 deletions(-)
+
+diff --git a/libs/renderengine/skia/AutoBackendTexture.cpp b/libs/renderengine/skia/AutoBackendTexture.cpp
+index acf933869b..ace6c1a4c4 100644
+--- a/libs/renderengine/skia/AutoBackendTexture.cpp
++++ b/libs/renderengine/skia/AutoBackendTexture.cpp
+@@ -66,6 +66,10 @@ sk_sp<SkImage> AutoBackendTexture::makeImage(ui::Dataspace dataspace, SkAlphaTyp
+ 
+     sk_sp<SkImage> image =
+             mBackendTexture->makeImage(alphaType, dataspace, releaseImageProc, this, options);
++    if (!image) {
++        // m8 (I31): texture import failed; no SkImage holds a release proc, so no ref.
++        return nullptr;
++    }
+     // The following ref will be counteracted by releaseProc, when SkImage is discarded.
+     ref();
+ 
+diff --git a/libs/renderengine/skia/SkiaRenderEngine.cpp b/libs/renderengine/skia/SkiaRenderEngine.cpp
+index c4b5c1f629..e6ed0c8abc 100644
+--- a/libs/renderengine/skia/SkiaRenderEngine.cpp
++++ b/libs/renderengine/skia/SkiaRenderEngine.cpp
+@@ -20,6 +20,7 @@
+ 
+ #include <string_view>
+ 
++#include <SkBitmap.h>
+ #include <SkBlendMode.h>
+ #include <SkBlurTypes.h>
+ #include <SkCanvas.h>
+@@ -1411,6 +1412,16 @@ void SkiaRenderEngine::drawLayersInternal(
+                                                               : kUnpremul_SkAlphaType;
+             sk_sp<SkImage> image =
+                     imageTextureRef->makeImage(layerDataspace, alphaType, colorSpaceOptions);
++            if (!image) {
++                // m8 (I31): the GPU could not import this buffer. Draw the layer as
++                // opaque black instead of aborting SurfaceFlinger.
++                SkBitmap blackBitmap;
++                blackBitmap.allocPixels(SkImageInfo::Make(1, 1, kRGBA_8888_SkColorType,
++                                                          kOpaque_SkAlphaType));
++                blackBitmap.eraseColor(SK_ColorBLACK);
++                blackBitmap.setImmutable();
++                image = SkImages::RasterFromBitmap(blackBitmap);
++            }
+             // If the image could not be created in such a way to respect item.isOpaque, then we
+             // need to use a workaround where we treat the image as premultiplied and apply
+             // SkBlendMode::kPlus with opaque black.
+diff --git a/libs/renderengine/skia/compat/GaneshBackendTexture.cpp b/libs/renderengine/skia/compat/GaneshBackendTexture.cpp
+index 2927437524..194512fe9a 100644
+--- a/libs/renderengine/skia/compat/GaneshBackendTexture.cpp
++++ b/libs/renderengine/skia/compat/GaneshBackendTexture.cpp
+@@ -74,6 +74,17 @@ GaneshBackendTexture::GaneshBackendTexture(sk_sp<GrDirectContext> grContext,
+         LOG_ALWAYS_FATAL("Unexpected graphics API %u", static_cast<unsigned>(graphicsApi));
+     }
+ 
++    if (!mBackendTexture.isValid() && !isOutputBuffer && desc.width && desc.height) {
++        // m8 (I31): the legacy Adreno driver rejects some decoder buffers
++        // (glEGLImageTargetTexture2DOES -> GL_INVALID_OPERATION). Do not take
++        // SurfaceFlinger down for a single input layer; makeImage() returns null
++        // and SkiaRenderEngine draws the layer black instead.
++        ALOGE("Failed to create a valid texture (input layer, drawn black). [%p]:[%d,%d] "
++              "isProtected:%d format:%d",
++              this, desc.width, desc.height, createProtectedImage, desc.format);
++        return;
++    }
++
+     if (!mBackendTexture.isValid() || !desc.width || !desc.height) {
+         LOG_ALWAYS_FATAL("Failed to create a valid texture. [%p]:[%d,%d] isProtected:%d "
+                          "isWriteable:%d format:%d",
+@@ -93,9 +104,11 @@ sk_sp<SkImage> GaneshBackendTexture::makeImage(SkAlphaType alphaType, ui::Datasp
+                                                TextureReleaseProc releaseImageProc,
+                                                ReleaseContext releaseContext,
+                                                ftl::Flags<ColorSpaceOptions> options) {
+-    if (mBackendTexture.isValid()) {
+-        mUpdateProc(mImageCtx, mGrContext.get());
++    if (!mBackendTexture.isValid()) {
++        // m8 (I31): see constructor.
++        return nullptr;
+     }
++    mUpdateProc(mImageCtx, mGrContext.get());
+ 
+     SkColorType colorType = internalColorType();
+     if (alphaType == kUnknown_SkAlphaType) {

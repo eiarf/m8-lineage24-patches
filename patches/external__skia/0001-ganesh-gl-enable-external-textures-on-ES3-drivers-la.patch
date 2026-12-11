@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Muse (for eiarf)" <eiarf@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 13:05:45 +0000
+Subject: [PATCH] ganesh/gl: enable external textures on ES3 drivers lacking
+ _essl3 even with workarounds disabled (m8 I31)
+
+SurfaceFlinger RenderEngine sets fDisableDriverCorrectnessWorkarounds, which
+skipped the fix-up that turns on fExternalTextureSupport for ES3 drivers that
+only advertise GL_OES_EGL_image_external (Adreno 330 V@140). YUV/vendor-format
+AHardwareBuffers were then bound to GL_TEXTURE_2D and rejected by the driver
+(glEGLImageTargetTexture2DOES GL_INVALID_OPERATION) -> video drawn black in
+GPU composition. Apply the fix-up unconditionally on Android; switchable via
+debug.skia.ext_tex_es3 (1 default, 2 = ES2 extension string only, 0 = off).
+
+Not yet built or tested on device.
+
+Change-Id: I31a330e7e2f0c4d1b5a69788d3c2f1e0a4b5c6d7
+---
+ src/gpu/ganesh/gl/GrGLCaps.cpp | 33 +++++++++++++++++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+diff --git a/src/gpu/ganesh/gl/GrGLCaps.cpp b/src/gpu/ganesh/gl/GrGLCaps.cpp
+index 61f4c84aec..3fa901c8b1 100644
+--- a/src/gpu/ganesh/gl/GrGLCaps.cpp
++++ b/src/gpu/ganesh/gl/GrGLCaps.cpp
+@@ -54,6 +54,11 @@ class SkJSONWriter;
+ #include <TargetConditionals.h>
+ #endif
+ 
++#ifdef SK_BUILD_FOR_ANDROID
++#include <stdlib.h>
++#include <sys/system_properties.h>
++#endif
++
+ GrGLCaps::GrGLCaps(const GrContextOptions& contextOptions,
+                    const GrGLContextInfo& ctxInfo,
+                    const GrGLInterface* glInterface) : INHERITED(contextOptions) {
+@@ -888,6 +893,34 @@ void GrGLCaps::init(const GrContextOptions& contextOptions,
+                                                 &formatWorkarounds);
+     }
+ 
++#ifdef SK_BUILD_FOR_ANDROID
++    // m8 (I31): SurfaceFlinger's RenderEngine creates its Ganesh context with
++    // fDisableDriverCorrectnessWorkarounds = true, so the "ES3 driver that only advertises the
++    // ES2 image_external extension" fix-up inside applyDriverCorrectnessWorkarounds() never
++    // runs there. On such drivers (Adreno 330 V@140: GLES 3.0, GL_OES_EGL_image_external but no
++    // _essl3) fExternalTextureSupport stays false, AHardwareBuffers with a vendor/YUV format
++    // are then bound to GL_TEXTURE_2D instead of GL_TEXTURE_EXTERNAL_OES and the driver rejects
++    // them (glEGLImageTargetTexture2DOES -> GL_INVALID_OPERATION), i.e. no video picture in
++    // GPU composition. External texture support is a capability, not an optional workaround,
++    // so apply the same fix-up here regardless of that option.
++    //   debug.skia.ext_tex_es3 = 1 (default): enable both extension strings (same as upstream)
++    //                            2: only "#extension GL_OES_EGL_image_external"
++    //                            0: old behaviour (no external textures)
++    if (ctxInfo.hasExtension("GL_OES_EGL_image_external") &&
++        ctxInfo.glslGeneration() >= SkSL::GLSLGeneration::k330 &&
++        !shaderCaps->fExternalTextureSupport) {
++        char mode[PROP_VALUE_MAX] = {0};
++        int len = __system_property_get("debug.skia.ext_tex_es3", mode);
++        int m = (len > 0) ? atoi(mode) : 1;
++        if (m == 1 || m == 2) {
++            shaderCaps->fExternalTextureSupport = true;
++            shaderCaps->fExternalTextureExtensionString = "GL_OES_EGL_image_external";
++            shaderCaps->fSecondExternalTextureExtensionString =
++                    (m == 1) ? "GL_OES_EGL_image_external_essl3" : nullptr;
++        }
++    }
++#endif
++
+     // Requires msaa support, ES compatibility have already been detected.
+     this->initFormatTable(ctxInfo, gli, formatWorkarounds);
+ 

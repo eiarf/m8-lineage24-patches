@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HALFW worker <halfw@m8-work.local>
+Date: Thu, 10 Dec 2026 19:15:39 +0000
+Subject: [PATCH] VintfObject: do not fail the deprecation check for non-Treble
+ devices
+
+Since PRODUCT_ENFORCE_VINTF_MANIFEST became always true, checkvintf
+--check-compat runs for every device that installs a device manifest,
+including non-Treble devices whose manifest declares
+target-level="legacy". checkDeprecation() then fails with
+"Cannot find framework matrix at FCM version legacy" because the
+framework only ships matrices for FCM 7 and newer, and the build stops
+in check_vintf_compatible.
+
+A legacy device is older than every shipped matrix, so there is neither
+a matrix at its level nor an older matrix to deprecate against. Return
+NO_DEPRECATED_HALS for Level::LEGACY in that situation. Devices that
+declare a real FCM version are not affected.
+
+New for Android 17 (HTC One M8 bring-up); not part of the LineageOS-UL
+delta.
+---
+ VintfObject.cpp | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/VintfObject.cpp b/VintfObject.cpp
+index 3ccaffa..33552c5 100644
+--- a/VintfObject.cpp
++++ b/VintfObject.cpp
+@@ -1011,6 +1011,17 @@ int32_t VintfObject::checkDeprecation(const std::vector<HidlInterfaceMetadata>&
+         [&](const CompatibilityMatrix& matrix) { return matrix.level() != deviceLevel; });
+     // Move these matrices into the targetMatrices vector...
+     std::move(targetMatricesPartition, matrixFragments.end(), std::back_inserter(targetMatrices));
++    if (targetMatrices.empty() && deviceLevel == Level::LEGACY) {
++        // Non-Treble device (target-level="legacy"). It is older than every
++        // framework compatibility matrix that is still shipped, so there is no
++        // matrix at its FCM version and no older matrix to compare against:
++        // the loop below would have nothing to iterate over. Deprecation of
++        // HAL versions is not defined for such devices, the same as when
++        // PRODUCT_ENFORCE_VINTF_MANIFEST was false for them.
++        LOG(WARNING) << "Device manifest has target-level \"legacy\"; "
++                     << "skipping HAL deprecation check.";
++        return NO_DEPRECATED_HALS;
++    }
+     if (targetMatrices.empty()) {
+         if (error) {
+             std::vector<std::string> files;

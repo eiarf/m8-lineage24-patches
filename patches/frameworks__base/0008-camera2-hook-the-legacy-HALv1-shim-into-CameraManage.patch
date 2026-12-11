@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: muse <muse@local>
+Date: Fri, 11 Dec 2026 08:51:15 +0000
+Subject: [PATCH] camera2: hook the legacy (HALv1) shim into CameraManager
+ behind a switch
+
+Switch: persist.camera.hal1.camera2shim (default false), read lazily once
+per process. With the switch off no new code runs and no legacy class is
+loaded; every change to existing code is a small gated branch.
+
+With the switch on:
+- getCameraCharacteristics: when the camera service fails with
+  ERROR_INVALID_OPERATION (what it returns for a HALv1 device, which has no
+  static metadata) or ERROR_DEPRECATED_HAL, build LEGACY characteristics
+  from ICameraService.getLegacyParameters + getCameraInfo through
+  LegacyMetadataMapper. If that fails too the original error is thrown.
+- openCameraDeviceUserAsync: a camera with LEGACY characteristics is
+  opened with CameraDeviceUserShim.connectBinderShim instead of
+  ICameraService.connectDevice (shared mode is rejected).
+- CameraDeviceImpl.setRemoteDevice: do not create the native result FMQ
+  reader for the in-process shim (asBinder() == null); results arrive
+  inline.
+
+No frameworks/av change is needed. Not compiled yet.
+
+Change-Id: I0c4a7fcd1d5a14e3537f9a257256e8906fcb2e17
+---
+ .../hardware/camera2/CameraManager.java       | 110 +++++++++++++++++-
+ .../camera2/impl/CameraDeviceImpl.java        |   8 ++
+ 2 files changed, 116 insertions(+), 2 deletions(-)
+
+diff --git a/core/java/android/hardware/camera2/CameraManager.java b/core/java/android/hardware/camera2/CameraManager.java
+index f833793a3945..97792287044f 100644
+--- a/core/java/android/hardware/camera2/CameraManager.java
++++ b/core/java/android/hardware/camera2/CameraManager.java
+@@ -767,7 +767,14 @@ public final class CameraManager {
+                                 getDevicePolicyFromContext(mContext));
+                 characteristics = prepareCameraCharacteristics(cameraId, info, cameraService);
+             } catch (ServiceSpecificException e) {
+-                throw ExceptionUtils.throwAsPublicException(e);
++                if (CameraManagerGlobal.isHal1Camera2ShimEnabled()
++                        && isHal1NoCharacteristicsError(e)) {
++                    // M8: camera HALv1 device, the service has no static metadata for it
++                    characteristics = getHal1LegacyCharacteristics(cameraId, compatInfo,
++                            cameraService, e);
++                } else {
++                    throw ExceptionUtils.throwAsPublicException(e);
++                }
+             } catch (RemoteException e) {
+                 // Camera service died - act as if the camera was disconnected
+                 throw new CameraAccessException(CameraAccessException.CAMERA_DISCONNECTED,
+@@ -1075,6 +1082,9 @@ public final class CameraManager {
+             final int oomScoreOffset, CameraCompatibilityInfo compatInfo, boolean sharedMode)
+             throws CameraAccessException {
+         CameraCharacteristics characteristics = getCameraCharacteristics(cameraId);
++        // M8: true only when the switch is on and this camera got LEGACY (HALv1) characteristics
++        final boolean hal1Shim = CameraManagerGlobal.isHal1Camera2ShimEnabled()
++                && isHal1LegacyCharacteristics(characteristics);
+         CameraDevice device = null;
+         synchronized (mLock) {
+             ICameraDeviceUser cameraUser = null;
+@@ -1104,7 +1114,7 @@ public final class CameraManager {
+ 
+                 AttributionSourceState clientAttribution =
+                         getClientAttribution(/* useContextAttributionSource= */ true);
+-                cameraUser =
++                cameraUser = hal1Shim ? connectHal1Camera2Shim(cameraId, callbacks, sharedMode) :
+                         cameraService.connectDevice(
+                                 callbacks,
+                                 cameraId,
+@@ -2042,6 +2052,88 @@ public final class CameraManager {
+         }
+     }
+ 
++    /**
++     * M8: system property that enables the camera2-on-HALv1 legacy shim
++     * ({@code android.hardware.camera2.legacy}). Default false: nothing below is used.
++     *
++     * @hide
++     */
++    public static final String HAL1_CAMERA2_SHIM_PROP = "persist.camera.hal1.camera2shim";
++
++    /**
++     * M8: whether the camera2-on-HALv1 legacy shim is enabled for this process.
++     *
++     * @hide
++     */
++    public static boolean isHal1Camera2ShimEnabled() {
++        return CameraManagerGlobal.isHal1Camera2ShimEnabled();
++    }
++
++    /**
++     * M8: does this camera service error mean "this is a HALv1 device without static metadata"?
++     * ERROR_DEPRECATED_HAL is the exact answer (needs the matching camera service patch);
++     * ERROR_INVALID_OPERATION is what the unpatched service returns for a HALv1 device
++     * (DeviceInfo::getCameraCharacteristics default), but it is not specific to HALv1, so
++     * {@link #getHal1LegacyCharacteristics} confirms it by asking for the legacy parameters.
++     */
++    private static boolean isHal1NoCharacteristicsError(ServiceSpecificException e) {
++        return e.errorCode == ICameraService.ERROR_DEPRECATED_HAL
++                || e.errorCode == ICameraService.ERROR_INVALID_OPERATION;
++    }
++
++    /**
++     * M8: build LEGACY characteristics for a HALv1 camera from its API1 parameters. Only called
++     * with the shim switch on. If the legacy route fails too, the original error is reported.
++     */
++    private CameraCharacteristics getHal1LegacyCharacteristics(String cameraId,
++            CameraCompatibilityInfo compatInfo, ICameraService cameraService,
++            ServiceSpecificException cause) throws CameraAccessException {
++        try {
++            int id = Integer.parseInt(cameraId);
++            String parameters = cameraService.getLegacyParameters(id);
++            android.hardware.CameraInfo info = cameraService.getCameraInfo(id, compatInfo,
++                    getClientAttribution(), getDevicePolicyFromContext(mContext));
++            return android.hardware.camera2.legacy.LegacyMetadataMapper.createCharacteristics(
++                    parameters, info, id, getDisplaySize());
++        } catch (NumberFormatException | ServiceSpecificException e) {
++            Log.e(TAG, "Camera " + cameraId + ": no legacy (HALv1) characteristics either", e);
++            throw ExceptionUtils.throwAsPublicException(cause);
++        } catch (RemoteException e) {
++            throw new CameraAccessException(CameraAccessException.CAMERA_DISCONNECTED,
++                    "Camera service is currently unavailable", e);
++        }
++    }
++
++    /** M8: characteristics made by the legacy shim are the only ones with level LEGACY. */
++    private static boolean isHal1LegacyCharacteristics(CameraCharacteristics characteristics) {
++        Integer level = characteristics.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL);
++        return level != null
++                && level == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY;
++    }
++
++    /**
++     * M8: open a HALv1 camera through the in-process camera2-on-API1 shim instead of
++     * {@code ICameraService.connectDevice}. Only called with the shim switch on. Errors are
++     * ServiceSpecificExceptions with ICameraService codes, like connectDevice.
++     */
++    private ICameraDeviceUser connectHal1Camera2Shim(String cameraId,
++            ICameraDeviceCallbacks callbacks, boolean sharedMode) {
++        if (sharedMode) {
++            throw new ServiceSpecificException(ICameraService.ERROR_INVALID_OPERATION,
++                    "Shared mode is not supported on a legacy (HALv1) camera");
++        }
++        int id;
++        try {
++            id = Integer.parseInt(cameraId);
++        } catch (NumberFormatException e) {
++            throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
++                    "Expected a numeric id for a legacy (HALv1) camera, got: " + cameraId);
++        }
++        Log.i(TAG, "Using the camera2 legacy shim for HALv1 camera " + cameraId);
++        return android.hardware.camera2.legacy.CameraDeviceUserShim.connectBinderShim(callbacks,
++                id, getDisplaySize());
++    }
++
+     /**
+      * Queries the camera service if a cameraId is a hidden physical camera that belongs to a
+      * logical camera device.
+@@ -2289,6 +2381,20 @@ public final class CameraManager {
+         public static final boolean sLandscapeToPortrait =
+                 SystemProperties.getBoolean(LANDSCAPE_TO_PORTRAIT_PROP, false);
+ 
++        // M8: switch for the camera2-on-HALv1 legacy shim (android.hardware.camera2.legacy).
++        // Default off. Read lazily and only once per process: this class is preloaded by
++        // zygote, so a static initializer would freeze the value at boot. -1 = not read yet.
++        private static volatile int sHal1Camera2Shim = -1;
++
++        public static boolean isHal1Camera2ShimEnabled() {
++            int value = sHal1Camera2Shim;
++            if (value < 0) {
++                value = SystemProperties.getBoolean(HAL1_CAMERA2_SHIM_PROP, false) ? 1 : 0;
++                sHal1Camera2Shim = value;
++            }
++            return value == 1;
++        }
++
+         public static CameraManagerGlobal get() {
+             return gCameraManager;
+         }
+diff --git a/core/java/android/hardware/camera2/impl/CameraDeviceImpl.java b/core/java/android/hardware/camera2/impl/CameraDeviceImpl.java
+index c0640359c848..be8d40f074bd 100644
+--- a/core/java/android/hardware/camera2/impl/CameraDeviceImpl.java
++++ b/core/java/android/hardware/camera2/impl/CameraDeviceImpl.java
+@@ -494,6 +494,12 @@ public class CameraDeviceImpl extends CameraDevice
+             if (mInError) return;
+ 
+             mRemoteDevice = new ICameraDeviceUserWrapper(remoteDevice);
++            // M8: the in-process camera2 legacy shim (HALv1, asBinder() == null) has no result
++            // metadata FMQ and always delivers results inline (CameraMetadataInfo.metadata), so
++            // no native FMQ reader is created for it: mFMQReader stays 0, which nativeClose()
++            // accepts. Only reachable with the shim switch on.
++            final boolean hal1Shim = CameraManager.isHal1Camera2ShimEnabled()
++                    && remoteDevice.asBinder() == null;
+             Parcel resultParcel = Parcel.obtain();
+ 
+             // Passing in PARCELABLE_WRITE_RETURN_VALUE closes the ParcelFileDescriptors
+@@ -501,9 +507,11 @@ public class CameraDeviceImpl extends CameraDevice
+             // Though these will be closed when GC runs, that may not happen for a while.
+             // Also, apps running with StrictMode would get warnings / crash in the case they're not
+             // explicitly closed.
++            if (!hal1Shim) {
+             mRemoteDevice.getCaptureResultMetadataQueue().writeToParcel(resultParcel,
+                     Parcelable.PARCELABLE_WRITE_RETURN_VALUE);
+             mFMQReader = nativeCreateFMQReader(resultParcel);
++            }
+             // Recycle since resultParcel would dup fds from MQDescriptor as well. We don't
+             // need them after the native FMQ reader has been created. That is since the native
+             // creates calls MQDescriptor.readFromParcel() which again dups the fds.

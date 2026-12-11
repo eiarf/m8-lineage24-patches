@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Muse (for eiarf)" <eiarf@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 14:51:49 +0000
+Subject: [PATCH] backuptool: fall back when the recovery has no /product (old
+ TWRP)
+
+On TWRP 3.0.2-0 the version check looked for ro.lineage.version under
+/product and silently skipped backup and restore of addon.d.
+
+Change-Id: Ifd8c6adce8c92c579eaf8e3b33eba73335c79e3a
+---
+ prebuilt/common/bin/backuptool.sh | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/prebuilt/common/bin/backuptool.sh b/prebuilt/common/bin/backuptool.sh
+index 1d6e5edf..3e13d578 100755
+--- a/prebuilt/common/bin/backuptool.sh
++++ b/prebuilt/common/bin/backuptool.sh
+@@ -48,6 +48,10 @@ P=/product
+ if [ -L $P ]; then
+    # If symlink, assume no product partition exists, so access via $S(ystem)
+    P=$S/product
++elif [ ! -r $P/etc/build.prop ] && [ -r $S/product/etc/build.prop ]; then
++   # Old recoveries (e.g. TWRP 3.0.x) have no /product symlink in their ramdisk;
++   # product then lives inside the system image we just mounted.
++   P=$S/product
+ fi
+ 
+ # If there is no build.prop file the partition is probably empty.

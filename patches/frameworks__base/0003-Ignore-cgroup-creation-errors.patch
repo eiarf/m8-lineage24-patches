@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Wed, 18 Oct 2023 16:53:40 -0400
+Subject: [PATCH] Ignore cgroup creation errors
+
+Ported from LineageOS-UL 927e523 for Android 17.
+
+For old kernels who don't have those modern cgroups
+
+The original compiled out the createProcessGroup() failure handling in
+the zygote with #if 0 and removed the AssertionError in ProcessList for
+every kernel. Android 17 changes:
+ - libprocessgroup_setup now mounts a cgroup v1 fallback hierarchy on
+   kernels without cgroup v2, so createProcessGroup() is expected to
+   succeed there;
+ - the zygote only tolerates the failure when no process group
+   hierarchy is mounted at all (runtime check for cgroup.procs in its
+   root) and still logs it. With a hierarchy present the failure stays
+   fatal as upstream;
+ - ProcessList is left as upstream. Its check only applies to children
+   of the webview/app zygotes and already tolerates -ESRCH.
+---
+ core/jni/com_android_internal_os_Zygote.cpp | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/core/jni/com_android_internal_os_Zygote.cpp b/core/jni/com_android_internal_os_Zygote.cpp
+index 15a7ee4a0a39..36b6bff073f3 100644
+--- a/core/jni/com_android_internal_os_Zygote.cpp
++++ b/core/jni/com_android_internal_os_Zygote.cpp
+@@ -1909,6 +1909,16 @@ static void BindMountStorageDirs(JNIEnv* env, jobjectArray pkg_data_info_list,
+   }
+ }
+ 
++// Returns true if a cgroup hierarchy for process groups is mounted. cgroup.procs exists in the
++// root of a mounted cgroup hierarchy (v1 or v2) but not in the bare mount point.
++static bool ProcessGroupHierarchyAvailable() {
++    std::string root;
++    if (!CgroupGetControllerPath(CGROUPV2_HIERARCHY_NAME, &root)) {
++        return false;
++    }
++    return access((root + "/cgroup.procs").c_str(), F_OK) == 0;
++}
++
+ // Utility routine to specialize a zygote child process.
+ static void SpecializeCommon(JNIEnv* env, uid_t uid, gid_t gid, jintArray gids, jint runtime_flags,
+                              jobjectArray rlimits, jlong permitted_capabilities,
+@@ -1984,7 +1994,12 @@ static void SpecializeCommon(JNIEnv* env, uid_t uid, gid_t gid, jintArray gids,
+     // since the directory is owned by root.
+     if (getuid() == 0) {
+         const int rc = createProcessGroup(uid, getpid());
+-        if (rc != 0) {
++        if (rc != 0 && !ProcessGroupHierarchyAvailable()) {
++            // No cgroup hierarchy for process groups could be mounted on this kernel, so there
++            // is nothing to put the process in. Keep going without a process group.
++            ALOGE("createProcessGroup(%d, %d) failed: %s; no process group hierarchy", uid,
++                  /* pid= */ 0, strerror(-rc));
++        } else if (rc != 0) {
+             fail_fn(rc == -EROFS ? CREATE_ERROR("createProcessGroup failed, kernel missing "
+                                                 "CONFIG_CGROUP_CPUACCT?")
+                                  : CREATE_ERROR("createProcessGroup(%d, %d) failed: %s", uid,

@@ -1,0 +1,2 @@
+symlink hardware/qcom-caf/msm8974/Android.mk ../common/os_pickup.mk
+symlink hardware/qcom-caf/msm8974/Android.bp ../common/os_pickup.bp

@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: M8 LOS24 port <m8-los24-port@localhost>
+Date: Thu, 10 Dec 2026 19:29:03 +0000
+Subject: [PATCH] lmkd: do not wait for BPF programs on kernels without BPF
+
+After boot completes lmkd initialises the memevent listener, which
+first calls android::bpf::waitForProgsLoaded(). That helper loops until
+the bpf.progs_loaded property is set. On a kernel without eBPF (3.4)
+the programs can never be loaded, so the lmkd main loop blocks forever
+at LMK_BOOT_COMPLETED: it stops serving the ActivityManager socket and
+stops writing oom_score_adj, which the in-kernel low memory killer
+depends on.
+
+Skip the memevent listener when the kernel has no BPF filesystem
+(/sys/fs/bpf is only present when the kernel supports it). lmkd already
+handles the listener being unavailable ("Using vmstats for direct
+reclaim and kswapd detection"). Kernels with BPF are unaffected.
+
+New for Android 17, no LineageOS-UL lineage-21.0 counterpart.
+---
+ lmkd.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/lmkd.cpp b/lmkd.cpp
+index 4bac215..c1fb2cc 100644
+--- a/lmkd.cpp
++++ b/lmkd.cpp
+@@ -3534,6 +3534,14 @@ static bool init_memevent_listener_monitoring() {
+ 
+     if (memevent_listener) return true;
+ 
++    // Memevents are delivered by BPF programs. A kernel without the BPF filesystem (older than
++    // 4.4) cannot load them, so bpf.progs_loaded would never be set and the wait below would
++    // block the lmkd main loop forever. Use the vmstat based detection there.
++    if (access("/sys/fs/bpf", F_OK) != 0) {
++        ALOGI("Kernel has no BPF filesystem, memevents are not available");
++        return false;
++    }
++
+     // Make sure bpf programs are loaded, else we'll wait until they are loaded
+     android::bpf::waitForProgsLoaded();
+     memevent_listener = std::make_unique<android::bpf::memevents::MemEventListener>(

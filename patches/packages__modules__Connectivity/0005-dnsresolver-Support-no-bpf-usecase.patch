@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: z3DD3r <z3dd3r@gmail.com>
+Date: Thu, 10 Dec 2026 19:25:25 +0000
+Subject: [PATCH] dnsresolver: Support no-bpf usecase
+
+Ported from LineageOS-UL fa7f86e6ce270be564e575338dd4e08ffb74bb33 for
+Android 17.
+
+Same intent as the original: DnsBpfHelper::init() must not fail and
+isUidNetworkingBlocked() must answer "not blocked" when there is no
+eBPF. What changed: the original did this unconditionally (it ignored
+map init errors and returned false whenever the maps were invalid); here
+both are limited to kernels without the bpf(2) system call, detected at
+runtime with isBpfLessKernel(), so that a missing map on an eBPF capable
+kernel is still reported as an error to the DNS resolver.
+
+With init() succeeding, the abort() in the DNS resolver
+(DnsProxyListener: "if (ADnsHelper_init()) abort();") is not reached,
+which makes LineageOS-UL android_packages_modules_DnsResolver
+70d3ad7f3aa68750dcb2860e2f14f52e07369a55 "Dont abort if the DnsHelper
+failed to init on BPF-less kernel" unnecessary on Android 17.
+---
+ bpf/dns_helper/DnsBpfHelper.cpp | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/bpf/dns_helper/DnsBpfHelper.cpp b/bpf/dns_helper/DnsBpfHelper.cpp
+index 835efee8d2..fe9885a1e0 100644
+--- a/bpf/dns_helper/DnsBpfHelper.cpp
++++ b/bpf/dns_helper/DnsBpfHelper.cpp
+@@ -72,6 +72,14 @@ base::Result<void> DnsBpfHelper::init() {
+     return {};
+   }
+ 
++  // A kernel without the bpf(2) system call has none of these maps and cannot block the
++  // networking of any uid through them: succeed with the maps left invalid, see
++  // isUidNetworkingBlocked(). Kernels that do have bpf() still fail hard on a missing map.
++  if (bpf::isBpfLessKernel()) {
++    LOG(WARNING) << __func__ << ": kernel has no bpf() system call, uid blocking state unavailable";
++    return {};
++  }
++
+   RETURN_IF_RESULT_NOT_OK(mConfigurationMap.init(CONFIGURATION_MAP_PATH));
+   RETURN_IF_RESULT_NOT_OK(mUidOwnerMap.init(UID_OWNER_MAP_PATH));
+   RETURN_IF_RESULT_NOT_OK(mDataSaverEnabledMap.init(DATA_SAVER_ENABLED_MAP_PATH));
+@@ -80,6 +88,8 @@ base::Result<void> DnsBpfHelper::init() {
+ 
+ base::Result<bool> DnsBpfHelper::isUidNetworkingBlocked(uid_t uid, bool metered) {
+   if (is_system_uid(uid)) return false;
++  // Nothing is enforced by the kernel when it has no bpf(2) system call, see init().
++  if (bpf::isBpfLessKernel()) return false;
+   if (!mConfigurationMap.isValid() || !mUidOwnerMap.isValid()) {
+     LOG(ERROR) << __func__
+                << ": BPF maps are not ready. Forgot to call ADnsHelper_init?";

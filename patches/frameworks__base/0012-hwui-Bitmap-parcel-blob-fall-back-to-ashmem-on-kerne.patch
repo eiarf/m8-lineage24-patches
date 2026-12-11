@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Muse (for eiarf)" <eiarf@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 11:57:52 +0000
+Subject: [PATCH] hwui: Bitmap parcel blob: fall back to ashmem on kernels
+ without memfd sealing (m8 I32)
+
+The 3.4 kernel has memfd_create() but no F_ADD_SEALS (EINVAL), so every
+bitmap > 12 KB sent over binder failed with "Could not copy bitmap to
+parcel blob". On EINVAL use the pre-memfd ashmem path (code as in
+Android 14, LineageOS-UL lineage-21.0 libs/hwui/jni/Bitmap.cpp).
+
+Change-Id: I51129e9b13c78fe6bc6953c383f907ccef48caf1
+---
+ libs/hwui/jni/Bitmap.cpp | 23 ++++++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/libs/hwui/jni/Bitmap.cpp b/libs/hwui/jni/Bitmap.cpp
+index e01c42fadf7f..c47adbd5e06e 100644
+--- a/libs/hwui/jni/Bitmap.cpp
++++ b/libs/hwui/jni/Bitmap.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <android-base/unique_fd.h>
+ #include <com_android_graphics_hwui_flags.h>
++#include <cutils/ashmem.h>
+ #include <fcntl.h>
+ #include <hwui/Bitmap.h>
+ #include <hwui/Paint.h>
+@@ -817,7 +818,27 @@ static binder_status_t writeBlob(AParcel* parcel, uint64_t bitmapId, const SkBit
+                     // functionally equivalent.
+                     // See: b/409846908#comment39
+                     | (immutable ? F_SEAL_FUTURE_WRITE : 0))) {
+-            return STATUS_UNKNOWN_ERROR;
++            // m8 (I32): the 3.4 kernel has memfd_create() but no file sealing at all
++            // (F_ADD_SEALS -> EINVAL). Fall back to the pre-memfd ashmem path
++            // (same code as Android 14, LineageOS-UL lineage-21.0 writeBlob).
++            if (errno != EINVAL) {
++                return STATUS_UNKNOWN_ERROR;
++            }
++            fd.reset(ashmem_create_region(ashmemId.c_str(), size));
++            if (fd.get() < 0) {
++                return STATUS_NO_MEMORY;
++            }
++            {
++                void* dest = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
++                if (dest == MAP_FAILED) {
++                    return STATUS_NO_MEMORY;
++                }
++                memcpy(dest, data, size);
++                munmap(dest, size);
++            }
++            if (immutable && ashmem_set_prot_region(fd.get(), PROT_READ) < 0) {
++                return STATUS_UNKNOWN_ERROR;
++            }
+         }
+ 
+         // Workaround b/149851140 in AParcel_writeParcelFileDescriptor

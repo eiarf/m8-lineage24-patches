@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: koron393 <koron393@gmail.com>
+Date: Thu, 10 Dec 2026 19:26:32 +0000
+Subject: [PATCH] Bring back traffic indicators for legacy devices
+
+Ported from LineageOS-UL c89b53a5adc1378608f615d361d890fa2ae40aa9 for
+Android 17 (rewritten).
+
+The original change made the NetworkStatsService JNI fall back to the
+xt_qtaguid proc files (/proc/net/xt_qtaguid/iface_stat_fmt and
+/proc/net/xt_qtaguid/stats) when the BPF stats were unavailable, so that
+TrafficStats (and with it the status bar traffic indicator and the
+interface totals of data usage) kept working on kernels without eBPF.
+
+What changed for Android 17:
+ - the fallback lives in libnetworkstats (bpfGetIfaceStats(),
+   bpfGetIfIndexStats(), parseBpfNetworkStatsDev()), which is what both
+   the NetworkStatsService and the NetworkStatsFactory JNI call now;
+ - it is only used when isBpfLessKernel() reports that the kernel has no
+   bpf(2) system call, never to paper over a missing map elsewhere;
+ - it reads /proc/net/dev, which every kernel provides, instead of the
+   xt_qtaguid files: netd no longer installs the qtaguid/owner match
+   rules that made xt_qtaguid count anything, so those files cannot be
+   relied upon;
+ - parseBpfNetworkStatsDetail() returns an empty snapshot on such a
+   kernel instead of an error, so the periodic poll still records the
+   per-interface numbers.
+
+Per-uid and per-tag statistics (bpfGetUidStats(), the detail snapshot)
+remain unavailable on a kernel without eBPF.
+---
+ .../libs/libnetworkstats/BpfNetworkStats.cpp  | 73 +++++++++++++++++++
+ 1 file changed, 73 insertions(+)
+
+diff --git a/service-t/native/libs/libnetworkstats/BpfNetworkStats.cpp b/service-t/native/libs/libnetworkstats/BpfNetworkStats.cpp
+index e2b6e1e116..481dd081bc 100644
+--- a/service-t/native/libs/libnetworkstats/BpfNetworkStats.cpp
++++ b/service-t/native/libs/libnetworkstats/BpfNetworkStats.cpp
+@@ -14,8 +14,11 @@
+  * limitations under the License.
+  */
+ 
++#include <errno.h>
++#include <functional>
+ #include <inttypes.h>
+ #include <net/if.h>
++#include <stdio.h>
+ #include <string.h>
+ #include <unordered_set>
+ 
+@@ -103,6 +106,40 @@ void bpfRegisterIface(const char* iface) {
+     updateCache(ifindex, ifname);
+ }
+ 
++// Fallback for kernels without the bpf(2) system call (see isBpfLessKernel()). They have no
++// iface stats map, but the kernel still maintains the same per-interface counters in
++// /proc/net/dev. Calls fn(ifname, stats) for every interface except loopback (which is not
++// network usage). Returns 0 on success or -errno. Per-uid and per-tag statistics have no
++// equivalent source and stay unavailable on such kernels.
++static int forEachProcNetDevIface(
++        const std::function<void(const char*, const StatsValue&)>& fn) {
++    FILE* fp = fopen("/proc/net/dev", "re");
++    if (!fp) return -errno;
++
++    char line[512];
++    while (fgets(line, sizeof(line), fp)) {
++        // Format (after two header lines that contain no ':'):
++        // iface: rxBytes rxPackets errs drop fifo frame compressed multicast txBytes txPackets ...
++        char* colon = strchr(line, ':');
++        if (!colon) continue;
++        *colon = '\0';
++        const char* name = line;
++        while (*name == ' ') name++;
++        if (!name[0] || strlen(name) >= IFNAMSIZ) continue;
++        if (!strcmp(name, "lo")) continue;
++
++        StatsValue value = {};
++        if (sscanf(colon + 1,
++                   "%" SCNu64 " %" SCNu64 " %*s %*s %*s %*s %*s %*s %" SCNu64 " %" SCNu64,
++                   &value.rxBytes, &value.rxPackets, &value.txBytes, &value.txPackets) != 4) {
++            continue;
++        }
++        fn(name, value);
++    }
++    fclose(fp);
++    return 0;
++}
++
+ int bpfGetUidStatsInternal(uid_t uid, StatsValue* stats,
+                            const BpfMapRO<uint32_t, StatsValue>& appUidStatsMap) {
+     auto statsEntry = appUidStatsMap.readValue(uid);
+@@ -170,6 +207,13 @@ int bpfGetIfaceStatsInternal(const char* iface, StatsValue* stats,
+ }
+ 
+ int bpfGetIfaceStats(const char* iface, StatsValue* stats) {
++    if (isBpfLessKernel()) {
++        *stats = {};
++        return forEachProcNetDevIface([iface, stats](const char* name, const StatsValue& value) {
++            // a null iface is the wildcard, like in bpfGetIfaceStatsInternal()
++            if (!iface || !strcmp(iface, name)) *stats += value;
++        });
++    }
+     return bpfGetIfaceStatsInternal(iface, stats, getIfaceStatsMap(), ifindex2name);
+ }
+ 
+@@ -185,6 +229,15 @@ int bpfGetIfIndexStatsInternal(uint32_t ifindex, StatsValue* stats,
+ }
+ 
+ int bpfGetIfIndexStats(int ifindex, StatsValue* stats) {
++    if (isBpfLessKernel()) {
++        char name[IFNAMSIZ] = {};
++        if (!if_indextoname(ifindex, name)) {
++            // same result as a missing map entry in bpfGetIfIndexStatsInternal()
++            *stats = {};
++            return 0;
++        }
++        return bpfGetIfaceStats(name, stats);
++    }
+     return bpfGetIfIndexStatsInternal(ifindex, stats, getIfaceStatsMap());
+ }
+ 
+@@ -253,6 +306,11 @@ int parseBpfNetworkStatsDetailInternal(std::vector<stats_line>& lines,
+ }
+ 
+ int parseBpfNetworkStatsDetail(std::vector<stats_line>* lines) {
++    // No per-uid/per-tag accounting exists on a kernel without the bpf(2) system call:
++    // report an empty (but valid) snapshot so that the periodic stats poll, which also
++    // collects the per-interface numbers, does not fail as a whole.
++    if (isBpfLessKernel()) return 0;
++
+     static BpfMapRO<uint32_t, uint32_t> configurationMap(CONFIGURATION_MAP_PATH);
+     static BpfMap<StatsKey, StatsValue> statsMapA(STATS_MAP_A_PATH);
+     static BpfMap<StatsKey, StatsValue> statsMapB(STATS_MAP_B_PATH);
+@@ -317,6 +375,21 @@ int parseBpfNetworkStatsDevInternal(std::vector<stats_line>& lines,
+ }
+ 
+ int parseBpfNetworkStatsDev(std::vector<stats_line>* lines) {
++    if (isBpfLessKernel()) {
++        int ret = forEachProcNetDevIface([lines](const char* name, const StatsValue& value) {
++            StatsKey fakeKey = {
++                .uid = (uint32_t)UID_ALL,
++                .tag = (uint32_t)TAG_NONE,
++                .counterSet = (uint32_t)SET_ALL,
++            };
++            IfaceValue ifname = {};
++            strlcpy(ifname.name, name, sizeof(ifname.name));
++            lines->push_back(populateStatsEntry(fakeKey, value, ifname));
++        });
++        if (ret) return ret;
++        groupNetworkStats(*lines);
++        return 0;
++    }
+     return parseBpfNetworkStatsDevInternal(*lines, getIfaceStatsMap(), ifindex2name);
+ }
+ 

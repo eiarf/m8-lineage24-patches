@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: khalvat-M <mmba313@gmail.com>
+Date: Thu, 10 Dec 2026 19:18:32 +0000
+Subject: [PATCH] Revert "common: Delete labels of legacy GNSS and Wi-Fi
+ service HALs"
+
+Ported from LineageOS-UL 95115d3 (android_device_lineage_sepolicy,
+lineage-21.0) for Android 17. Only the GNSS label is restored: the
+legacy GNSS passthrough service is brought back in
+hardware/lineage/interfaces, the legacy Wi-Fi HIDL service is not
+(Android 17 runs Wi-Fi without a vendor HAL on this device).
+---
+ common/vendor/file_contexts | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/common/vendor/file_contexts b/common/vendor/file_contexts
+index 96c1150..1629e20 100644
+--- a/common/vendor/file_contexts
++++ b/common/vendor/file_contexts
+@@ -5,6 +5,9 @@
+ /(vendor|system/vendor)/bin/hw/android\.hardware\.biometrics\.fingerprint@2\.0-service u:object_r:hal_fingerprint_default_exec:s0
+ /(vendor|system/vendor)/bin/hw/android\.hardware\.biometrics\.fingerprint-service\.lineage u:object_r:hal_fingerprint_default_exec:s0
+ 
++# GNSS HAL
++/(vendor|system/vendor)/bin/hw/android\.hardware\.gnss@1\.0-service\.legacy u:object_r:hal_gnss_default_exec:s0
++
+ # Health HAL
+ /(vendor|system/vendor)/bin/hw/android\.hardware\.health-service\.batteryless u:object_r:hal_health_default_exec:s0
+ /(vendor|system/vendor)/bin/hw/vendor\.lineage\.health-service\.default u:object_r:hal_lineage_health_default_exec:s0

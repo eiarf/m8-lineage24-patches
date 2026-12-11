@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Muse (for eiarf)" <eiarf@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 14:01:04 +0000
+Subject: [PATCH] ganesh/gl: default debug.skia.ext_tex_es3 to 2 (ES2 extension
+ string only)
+
+Tested on the HTC One M8 (Adreno 330, shader compiler E031.29, build r11,
+2026-12-11 20:54-20:58 WIB): with mode 1 the driver rejects
+"#extension GL_OES_EGL_image_external_essl3" and every external-texture
+shader fails to compile; with mode 2 the shaders compile and decoder
+buffers are drawn by RenderEngine (visible in screenshots).
+
+Change-Id: I557987e2fc54725eacfc8f1783cb25af4f6df90d
+---
+ src/gpu/ganesh/gl/GrGLCaps.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/gpu/ganesh/gl/GrGLCaps.cpp b/src/gpu/ganesh/gl/GrGLCaps.cpp
+index 3fa901c8b1..d613a39af8 100644
+--- a/src/gpu/ganesh/gl/GrGLCaps.cpp
++++ b/src/gpu/ganesh/gl/GrGLCaps.cpp
+@@ -911,7 +911,7 @@ void GrGLCaps::init(const GrContextOptions& contextOptions,
+         !shaderCaps->fExternalTextureSupport) {
+         char mode[PROP_VALUE_MAX] = {0};
+         int len = __system_property_get("debug.skia.ext_tex_es3", mode);
+-        int m = (len > 0) ? atoi(mode) : 1;
++        int m = (len > 0) ? atoi(mode) : 2;
+         if (m == 1 || m == 2) {
+             shaderCaps->fExternalTextureSupport = true;
+             shaderCaps->fExternalTextureExtensionString = "GL_OES_EGL_image_external";

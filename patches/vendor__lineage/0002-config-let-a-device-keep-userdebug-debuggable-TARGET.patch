@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Muse (for eiarf)" <eiarf@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 03:31:58 +0000
+Subject: [PATCH] config: let a device keep userdebug debuggable
+ (TARGET_KEEP_USERDEBUG_DEBUGGABLE)
+
+Change-Id: I505881faeb52c3495a9745d29d6e1972500ffc4e
+---
+ config/common.mk | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/config/common.mk b/config/common.mk
+index c3a9eedf..c5d09ec7 100644
+--- a/config/common.mk
++++ b/config/common.mk
+@@ -40,8 +40,10 @@ else
+ PRODUCT_SYSTEM_EXT_PROPERTIES += ro.adb.secure=1
+ 
+ # Set ro.debuggable=0 for userdebug
++ifneq ($(TARGET_KEEP_USERDEBUG_DEBUGGABLE),true)
+ PRODUCT_NOT_DEBUGGABLE_IN_USERDEBUG := true
+ endif
++endif
+ 
+ # Disable extra StrictMode features on all non-engineering builds
+ PRODUCT_PRODUCT_PROPERTIES += persist.sys.strictmode.disable=true

@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: M8 LOS24 port <m8-los24-port@localhost>
+Date: Thu, 10 Dec 2026 19:17:14 +0000
+Subject: [PATCH] libprocessgroup: set up process groups on kernels without
+ cgroup v2
+
+Kernel 3.4 (and anything older than 4.5) has no cgroup2 filesystem, no
+cpuset_v2_mode mount option and may be built without some of the v1
+controllers listed in cgroups.json (the HTC msm8974 kernel has neither
+cpuset nor blkio). On Android 17 any of these makes CgroupSetup() bail
+out at the first failing controller, which leaves no hierarchy for the
+uid_<uid>/pid_<pid> process groups, and then createProcessGroup() fails
+for every service and every zygote child.
+
+Handle the missing kernel features at runtime instead:
+ - if mounting cgroup2 fails with ENODEV, mount a named cgroup v1
+   hierarchy without controllers on the same path. cgroup.procs is all
+   that process group creation/signalling/removal needs.
+ - retry the cpuset mount without cpuset_v2_mode.
+ - skip a v1 controller that /proc/cgroups says the kernel does not
+   have, instead of failing the whole setup.
+
+Kernels that do support these features take exactly the same path as
+before.
+
+Replaces LineageOS-UL system/core 01036024cd ("Fix support for devices
+without cgroupv2 support") for Android 17: instead of ignoring the
+createProcessGroup() error in init, give it a hierarchy to work with.
+---
+ libprocessgroup/setup/cgroup_map_write.cpp | 70 +++++++++++++++++++++-
+ 1 file changed, 68 insertions(+), 2 deletions(-)
+
+diff --git a/libprocessgroup/setup/cgroup_map_write.cpp b/libprocessgroup/setup/cgroup_map_write.cpp
+index 0b26e9568..ff3ead8a5 100644
+--- a/libprocessgroup/setup/cgroup_map_write.cpp
++++ b/libprocessgroup/setup/cgroup_map_write.cpp
+@@ -27,6 +27,7 @@
+ #include <sys/types.h>
+ #include <unistd.h>
+ 
++#include <android-base/file.h>
+ #include <android-base/logging.h>
+ #include <processgroup/cgroup_descriptor.h>
+ #include <processgroup/processgroup.h>
+@@ -134,6 +135,49 @@ static bool IsOptionalController(const CgroupController* controller) {
+     return controller->flags() & CGROUPRC_CONTROLLER_FLAG_OPTIONAL;
+ }
+ 
++// Returns false only if /proc/cgroups could be read and does not list the controller, i.e. the
++// running kernel was built without it. Any doubt is resolved in favour of "present" so that
++// genuine mount failures keep being reported as errors.
++static bool KernelHasCgroupController(const char* name) {
++    std::string content;
++    if (!android::base::ReadFileToString("/proc/cgroups", &content)) {
++        return true;
++    }
++
++    const std::string wanted(name);
++    size_t pos = 0;
++    while (pos < content.size()) {
++        size_t eol = content.find('\n', pos);
++        if (eol == std::string::npos) eol = content.size();
++        const std::string line = content.substr(pos, eol - pos);
++        pos = eol + 1;
++
++        if (line.empty() || line[0] == '#') continue;
++        // Format: subsys_name<TAB>hierarchy<TAB>num_cgroups<TAB>enabled
++        const size_t name_end = line.find_first_of(" \t");
++        if (line.substr(0, name_end) == wanted) return true;
++    }
++    return false;
++}
++
++// Kernels older than 4.5 have no cgroup2 filesystem at all. The cgroup v2 hierarchy is where the
++// per-application process groups (uid_<uid>/pid_<pid>) live, and those only need cgroup.procs,
++// which cgroup v1 provides as well. Mount a named cgroup v1 hierarchy without any controller on
++// the same path so that process group creation, signalling and removal keep working. The cgroup
++// v2 only features (cgroup.kill, cgroup.events, cgroup.freeze, memcg v2) stay unavailable and
++// their users already handle the corresponding files being absent.
++static bool MountLegacyProcessGroupHierarchy(const char* path) {
++    if (mount("none", path, "cgroup", MS_NODEV | MS_NOEXEC | MS_NOSUID,
++              "none,name=android_procgroup") < 0) {
++        PLOG(ERROR) << "Failed to mount a cgroup v1 process group hierarchy on " << path;
++        return false;
++    }
++
++    LOG(WARNING) << "Kernel has no cgroup v2 support; using a named cgroup v1 hierarchy on "
++                 << path << " for process groups";
++    return true;
++}
++
+ static bool MountV2CgroupController(const CgroupDescriptor& descriptor) {
+     const CgroupController* controller = descriptor.controller();
+ 
+@@ -153,8 +197,13 @@ static bool MountV2CgroupController(const CgroupDescriptor& descriptor) {
+         LOG(INFO) << "Mounting memcg with memory_recursiveprot failed. Retrying without.";
+         if (mount("none", controller->path(), "cgroup2", MS_NODEV | MS_NOEXEC | MS_NOSUID,
+                   nullptr) < 0) {
+-            PLOG(ERROR) << "Failed to mount cgroup v2";
+-            return IsOptionalController(controller);
++            const int saved_errno = errno;
++            // ENODEV means that the kernel does not know the cgroup2 filesystem type.
++            if (saved_errno != ENODEV || !MountLegacyProcessGroupHierarchy(controller->path())) {
++                errno = saved_errno;
++                PLOG(ERROR) << "Failed to mount cgroup v2";
++                return IsOptionalController(controller);
++            }
+         }
+     }
+ 
+@@ -201,6 +250,23 @@ static bool MountV1CgroupController(const CgroupDescriptor& descriptor) {
+ 
+     if (mount("none", controller->path(), "cgroup", MS_NODEV | MS_NOEXEC | MS_NOSUID,
+               options.c_str())) {
++        const int saved_errno = errno;
++        // cpuset_v2_mode was added in kernel 4.14. Older kernels reject the whole mount because
++        // of the unknown option, so retry with the options such kernels understand.
++        if (!strcmp(controller->name(), "cpuset") &&
++            mount("none", controller->path(), "cgroup", MS_NODEV | MS_NOEXEC | MS_NOSUID,
++                  "cpuset,noprefix") == 0) {
++            LOG(INFO) << "Mounted cpuset controller without cpuset_v2_mode";
++            return true;
++        }
++        if (!KernelHasCgroupController(controller->name())) {
++            // Nothing to mount: the controller is not built into this kernel. It stays unmounted
++            // and task profiles that reference it fail the same way as for optional controllers.
++            LOG(WARNING) << "Kernel does not provide the " << controller->name()
++                         << " cgroup controller, skipping it";
++            return true;
++        }
++        errno = saved_errno;
+         if (IsOptionalController(controller)) {
+             PLOG(INFO) << "Failed to mount optional controller " << controller->name();
+             return true;

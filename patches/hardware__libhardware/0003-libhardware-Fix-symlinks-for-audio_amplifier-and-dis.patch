@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vivekachooz <vivekachooz@gmail.com>
+Date: Thu, 20 Jun 2024 13:55:48 +0530
+Subject: [PATCH] libhardware: Fix symlinks for audio_amplifier and
+ display_defs
+
+* By running running 'update-includes.sh' script
+
+Change-Id: I2ca261ab41cf42a66345862f09cad9fde715c691
+(cherry picked from commit b923f817e9a095748f7ee86600586c9ff1c56c01)
+---
+ include/hardware/display_defs.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/include/hardware/display_defs.h b/include/hardware/display_defs.h
+index 91874b31..2660e81c 120000
+--- a/include/hardware/display_defs.h
++++ b/include/hardware/display_defs.h
+@@ -1 +1 @@
+-include_all/hardware/display_defs.h
+\ No newline at end of file
++../../include_all/hardware/display_defs.h
+\ No newline at end of file

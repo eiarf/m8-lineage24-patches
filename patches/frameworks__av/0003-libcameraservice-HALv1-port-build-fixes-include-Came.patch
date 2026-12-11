@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: muse <muse@local>
+Date: Fri, 11 Dec 2026 06:55:30 +0000
+Subject: [PATCH] libcameraservice: HALv1 port build fixes (include
+ CameraHardwareInterface.h, drop QCOM-only commands,
+ CameraProviderManager::mapToStatusT)
+
+Change-Id: Iee677d055a09145ea3c30e0e5272eb10481de2c7
+---
+ .../camera/libcameraservice/api1/CameraClient.cpp  | 14 --------------
+ .../camera/libcameraservice/api1/CameraClient.h    |  2 ++
+ .../common/CameraProviderManager.cpp               |  7 +++++++
+ 3 files changed, 9 insertions(+), 14 deletions(-)
+
+diff --git a/services/camera/libcameraservice/api1/CameraClient.cpp b/services/camera/libcameraservice/api1/CameraClient.cpp
+index 21e19f3123..36d44fd9f5 100644
+--- a/services/camera/libcameraservice/api1/CameraClient.cpp
++++ b/services/camera/libcameraservice/api1/CameraClient.cpp
+@@ -768,20 +768,6 @@ status_t CameraClient::sendCommand(int32_t cmd, int32_t arg1, int32_t arg2) {
+     } else if (cmd == CAMERA_CMD_PING) {
+         // If mHardware is 0, checkPidAndHardware will return error.
+         return OK;
+-    } else if (cmd == CAMERA_CMD_HISTOGRAM_ON) {
+-        enableMsgType(CAMERA_MSG_STATS_DATA);
+-    } else if (cmd == CAMERA_CMD_HISTOGRAM_OFF) {
+-        disableMsgType(CAMERA_MSG_STATS_DATA);
+-    } else if (cmd == CAMERA_CMD_METADATA_ON) {
+-        enableMsgType(CAMERA_MSG_META_DATA);
+-    } else if (cmd == CAMERA_CMD_METADATA_OFF) {
+-        disableMsgType(CAMERA_MSG_META_DATA);
+-    } else if ( cmd == CAMERA_CMD_LONGSHOT_ON ) {
+-        mLongshotEnabled = true;
+-    } else if ( cmd == CAMERA_CMD_LONGSHOT_OFF ) {
+-        mLongshotEnabled = false;
+-        disableMsgType(CAMERA_MSG_SHUTTER);
+-        disableMsgType(CAMERA_MSG_COMPRESSED_IMAGE);
+     }
+ 
+     return mHardware->sendCommand(cmd, arg1, arg2);
+diff --git a/services/camera/libcameraservice/api1/CameraClient.h b/services/camera/libcameraservice/api1/CameraClient.h
+index 4f5ff8e2ba..fac87b5464 100644
+--- a/services/camera/libcameraservice/api1/CameraClient.h
++++ b/services/camera/libcameraservice/api1/CameraClient.h
+@@ -19,6 +19,8 @@
+ 
+ #include "CameraService.h"
+ 
++#include "device1/CameraHardwareInterface.h"
++
+ namespace android {
+ 
+ class MemoryHeapBase;
+diff --git a/services/camera/libcameraservice/common/CameraProviderManager.cpp b/services/camera/libcameraservice/common/CameraProviderManager.cpp
+index 060c5890c5..71244eabf3 100644
+--- a/services/camera/libcameraservice/common/CameraProviderManager.cpp
++++ b/services/camera/libcameraservice/common/CameraProviderManager.cpp
+@@ -3791,3 +3791,10 @@ bool CameraProviderManager::isVirtualCameraHalEnabled() {
+ }
+ 
+ } // namespace android
++
++namespace android {
++// Used by the HALv1 CameraHardwareInterface.
++status_t CameraProviderManager::mapToStatusT(const hardware::camera::common::V1_0::Status& s) {
++    return HidlProviderInfo::mapToStatusT(s);
++}
++} // namespace android

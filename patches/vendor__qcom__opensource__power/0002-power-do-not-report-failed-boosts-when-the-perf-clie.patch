@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Muse (for eiarf)" <eiarf@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 13:13:29 +0000
+Subject: [PATCH] power: do not report failed boosts when the perf client has
+ no perf_hint
+
+On the HTC One M8 the vendor libqti-perfd-client.so (Android 6 era) exports
+perf_lock_acq/perf_lock_rel but not perf_hint, so every boost request
+returns handle 0 and the HAL logged on each interaction and app launch:
+  QTI PowerHAL: Failed process_boost for boost_handle
+  QTI PowerHAL: Failed to perform launch boost
+(32 + 10 lines in 16 minutes). The missing symbol is already reported once
+when the library is loaded ("Unable to get perf_hint function handle").
+
+Add perf_hint_supported() and keep the two per-request errors for devices
+whose perf client really offers perf_hint. Behaviour is unchanged: without
+perf_hint there never was a boost.
+
+Own design, no upstream reference found.
+Not compiled yet, not tested on the device.
+
+Change-Id: Ife1e57b68444d30028cbdd42fed1ca4c0eaa7f48
+---
+ power-common.c | 4 ++--
+ utils.c        | 6 ++++++
+ utils.h        | 1 +
+ 3 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/power-common.c b/power-common.c
+index e1c714a..c8f6934 100644
+--- a/power-common.c
++++ b/power-common.c
+@@ -81,7 +81,7 @@ static int prev_interaction_handle = -1;
+ int process_boost(int hint_id, int duration, int type) {
+     ALOGV("%s: acquiring perf lock", __func__);
+     int boost_handle = perf_hint_enable_with_type(hint_id, duration, type);
+-    if (!CHECK_HANDLE(boost_handle)) {
++    if (!CHECK_HANDLE(boost_handle) && perf_hint_supported()) {
+         ALOGE("Failed process_boost for boost_handle");
+     }
+     return boost_handle;
+@@ -315,7 +315,7 @@ void process_activity_launch_hint(void* data) {
+         launch_handle = process_boost(VENDOR_HINT_FIRST_LAUNCH_BOOST,
+                                                    kMaxLaunchDuration, LAUNCH_BOOST_V1);
+         if (!CHECK_HANDLE(launch_handle)) {
+-            ALOGE("Failed to perform launch boost");
++            if (perf_hint_supported()) ALOGE("Failed to perform launch boost");
+             return;
+         }
+         launch_mode = 1;
+diff --git a/utils.c b/utils.c
+index 478b800..292280d 100644
+--- a/utils.c
++++ b/utils.c
+@@ -317,6 +317,12 @@ int interaction_with_handle(int lock_handle, int duration, int num_args, int opt
+ 
+ // this is interaction_with_handle using perf_hint instead of
+ // perf_lock_acq
++// False when the perf client library is missing or too old to offer perf_hint
++// (for example the Android 6 era libqti-perfd-client of msm8974 devices).
++int perf_hint_supported(void) {
++    return qcopt_handle != NULL && perf_hint != NULL;
++}
++
+ int perf_hint_enable(int hint_id, int duration) {
+     int lock_handle = 0;
+ 
+diff --git a/utils.h b/utils.h
+index 1b409b5..c506781 100644
+--- a/utils.h
++++ b/utils.h
+@@ -53,6 +53,7 @@ void undo_initial_hint_action();
+ void release_request(int lock_handle);
+ void interaction(int duration, int num_args, int opt_list[]);
+ int interaction_with_handle(int lock_handle, int duration, int num_args, int opt_list[]);
++int perf_hint_supported(void);
+ int perf_hint_enable(int hint_id, int duration);
+ int perf_hint_enable_with_type(int hint_id, int duration, int type);
+ int send_perf_hint(int hint_id, const char* pkg, int duration, int type);

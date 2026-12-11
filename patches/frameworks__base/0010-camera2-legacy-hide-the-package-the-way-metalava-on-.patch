@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: m8 bring-up <m8@localhost>
+Date: Fri, 11 Dec 2026 09:20:15 +0000
+Subject: [PATCH] camera2 legacy: hide the package the way metalava on Android
+ 17 expects
+
+The imported package.html used {@hide}; metalava here only honours a bare
+@hide (as camera2/impl and camera2/utils do), so the whole legacy package
+was treated as new public API (E40).
+
+Change-Id: Ibc43c7a6d7cfb4e5183c2e8ced78f9919ef88ead
+---
+ core/java/android/hardware/camera2/legacy/package.html | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/core/java/android/hardware/camera2/legacy/package.html b/core/java/android/hardware/camera2/legacy/package.html
+index db6f78bbf628..cda34cfce600 100644
+--- a/core/java/android/hardware/camera2/legacy/package.html
++++ b/core/java/android/hardware/camera2/legacy/package.html
+@@ -1,3 +1,3 @@
+ <body>
+-{@hide}
+-</body>
+\ No newline at end of file
++@hide
++</body>

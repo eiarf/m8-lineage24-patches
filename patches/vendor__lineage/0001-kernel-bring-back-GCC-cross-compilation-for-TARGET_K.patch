@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Muse (for eiarf)" <eiarf@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:58:26 +0000
+Subject: [PATCH] kernel: bring back GCC cross-compilation for
+ TARGET_KERNEL_CLANG_COMPILE := false
+
+LineageOS 24 builds every kernel with clang/LLVM=1 and ignores
+TARGET_KERNEL_CLANG_COMPILE. A 3.4 kernel cannot be built that way; with
+the flag ignored the build falls through to the kernel Makefile's
+HOSTCC=gcc and stops with '/bin/sh: 1: gcc: not found'.
+
+When the device sets TARGET_KERNEL_CLANG_COMPILE := false, cross-compile
+with prebuilts/gcc/.../arm-linux-androideabi-4.9 (arm-linux-androidkernel-),
+keep clang for host tools and do not pass LLVM=1/LLVM_IAS=1.
+Based on the LineageOS 21 (LineageOS-UL) BoardConfigKernel.mk logic.
+
+Change-Id: I6ae8e339e505c919ba34e06325baa3c58b4004e5
+---
+ config/BoardConfigKernel.mk | 29 +++++++++++++++++++++++++++--
+ 1 file changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/config/BoardConfigKernel.mk b/config/BoardConfigKernel.mk
+index e47be972..526c970b 100644
+--- a/config/BoardConfigKernel.mk
++++ b/config/BoardConfigKernel.mk
+@@ -156,8 +156,33 @@ TARGET_KERNEL_EXT_MODULES ?=
+ # Set use the full path to the make command
+ KERNEL_MAKE_CMD := $(BUILD_TOP)/prebuilts/build-tools/$(HOST_PREBUILT_TAG)/bin/make
+ 
+-# Use LLVM's substitutes for GNU binutils
+-KERNEL_MAKE_FLAGS += LLVM=1 LLVM_IAS=1
++ifeq ($(TARGET_KERNEL_CLANG_COMPILE),false)
++    # Legacy kernels (3.x) that cannot be built with clang: cross-compile with the
++    # prebuilt GCC 4.9 and GNU binutils. Host tools are still built with clang.
++    KERNEL_GCC_PREBUILTS := $(BUILD_TOP)/prebuilts/gcc/$(HOST_PREBUILT_TAG)
++    KERNEL_TOOLCHAIN_arm := $(KERNEL_GCC_PREBUILTS)/arm/arm-linux-androideabi-4.9/bin
++    KERNEL_TOOLCHAIN_PREFIX_arm := arm-linux-androidkernel-
++    KERNEL_TOOLCHAIN_arm64 := $(KERNEL_GCC_PREBUILTS)/aarch64/aarch64-linux-android-4.9/bin
++    KERNEL_TOOLCHAIN_PREFIX_arm64 := aarch64-linux-android-
++    ifneq ($(strip $(TARGET_KERNEL_CROSS_COMPILE_PREFIX)),)
++        KERNEL_TOOLCHAIN_PATH := $(strip $(TARGET_KERNEL_CROSS_COMPILE_PREFIX))
++    else
++        KERNEL_TOOLCHAIN_PATH := $(KERNEL_TOOLCHAIN_$(KERNEL_ARCH))/$(KERNEL_TOOLCHAIN_PREFIX_$(KERNEL_ARCH))
++    endif
++    ifeq ($(wildcard $(KERNEL_TOOLCHAIN_PATH)gcc),)
++        $(error TARGET_KERNEL_CLANG_COMPILE is false but $(KERNEL_TOOLCHAIN_PATH)gcc does not exist)
++    endif
++    KERNEL_CROSS_COMPILE := CROSS_COMPILE="$(strip $(CCACHE_BIN) $(KERNEL_TOOLCHAIN_PATH))"
++    KERNEL_CC := CC="$(strip $(CCACHE_BIN) $(KERNEL_TOOLCHAIN_PATH)gcc)"
++    KERNEL_CLANG_TRIPLE :=
++    KERNEL_MAKE_FLAGS += HOSTCC=$(TARGET_KERNEL_CLANG_PATH)/bin/clang
++    KERNEL_MAKE_FLAGS += HOSTCXX=$(TARGET_KERNEL_CLANG_PATH)/bin/clang++
++    # Avoid "Unknown symbol _GLOBAL_OFFSET_TABLE_" errors
++    KERNEL_MAKE_FLAGS += CFLAGS_MODULE="-fno-pic"
++else
++    # Use LLVM's substitutes for GNU binutils
++    KERNEL_MAKE_FLAGS += LLVM=1 LLVM_IAS=1
++endif
+ 
+ # Pass prebuilt LZ4 path
+ KERNEL_MAKE_FLAGS += LZ4=$(BUILD_TOP)/prebuilts/kernel-build-tools/linux-x86/bin/lz4

@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: muse <muse@local>
+Date: Fri, 11 Dec 2026 08:51:14 +0000
+Subject: [PATCH] Camera: add a hidden cameraInitUnspecified() for the camera2
+ legacy shim
+
+Android 17 has openUninitialized() but no longer has cameraInitUnspecified(),
+which android.hardware.camera2.legacy.CameraDeviceUserShim (imported from
+LineageOS-UL f2b2b071b504361b7a54f95f70f406c5e8279d23) uses to connect a
+HALv1 camera and get the errno-style result instead of an exception.
+
+The new @hide method calls the existing private cameraInit() with the same
+context and compatibility info as open(int). No existing path or native
+method is changed; nothing calls it unless the shim is used.
+
+Change-Id: I03432d7838829fbce026f4e217fb22b297ebb1bc
+---
+ core/java/android/hardware/Camera.java | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/core/java/android/hardware/Camera.java b/core/java/android/hardware/Camera.java
+index 14d8a28546be..eb28dbf73d8b 100644
+--- a/core/java/android/hardware/Camera.java
++++ b/core/java/android/hardware/Camera.java
+@@ -661,6 +661,23 @@ public class Camera {
+      */
+     Camera() {}
+ 
++    /**
++     * Connect a Camera object created by {@link #openUninitialized()} to the given camera and
++     * return the detailed errno-style error code of the connection instead of throwing.
++     *
++     * <p>Intended to be used by the camera2 legacy shim
++     * ({@code android.hardware.camera2.legacy.CameraDeviceUserShim}) only; nothing else calls
++     * it. It uses the same {@link #cameraInit} path as {@link #open(int)}.</p>
++     *
++     * @return a detailed errno error code, or {@code NO_ERROR} on success
++     *
++     * @hide
++     */
++    public int cameraInitUnspecified(int cameraId) {
++        final Context context = ActivityThread.currentApplication().getApplicationContext();
++        return cameraInit(cameraId, context, CameraManager.getRotationOverride(context));
++    }
++
+     private void initAppOps() {
+         IBinder b = ServiceManager.getService(Context.APP_OPS_SERVICE);
+         mAppOps = IAppOpsService.Stub.asInterface(b);

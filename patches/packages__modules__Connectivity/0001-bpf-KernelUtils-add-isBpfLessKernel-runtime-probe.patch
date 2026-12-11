@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NET worker <net@m8-work.local>
+Date: Thu, 10 Dec 2026 19:24:10 +0000
+Subject: [PATCH] bpf: KernelUtils: add isBpfLessKernel() runtime probe
+
+Android 17 on the HTC One M8 (msm8974, kernel 3.4.113) has to run on a
+kernel that has no bpf(2) system call at all. The LineageOS-UL lineage-21.0
+changes this series is ported from mostly removed abort()/exit() calls
+unconditionally; for Android 17 the same goal is reached with a runtime
+probe so that eBPF capable kernels keep the stock (strict) behaviour.
+
+isBpfLessKernel() issues an invalid bpf() command once per process and
+reports true only when the kernel answers ENOSYS. It is not a kernel
+version check: isAtLeastKernelVersion() short-circuits below
+minSupportedKernelVer and ro.bpf.kver_override can fake the version.
+
+New helper for the Android 17 port (no single LineageOS-UL commit).
+
+Change-Id: I3f0c1a7e5b9d4c6e8a1f2b3c4d5e6f7a8b9c0d01
+---
+ bpf/headers/include/bpf/KernelUtils.h | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/bpf/headers/include/bpf/KernelUtils.h b/bpf/headers/include/bpf/KernelUtils.h
+index 1ee34f056f..62c9967f3c 100644
+--- a/bpf/headers/include/bpf/KernelUtils.h
++++ b/bpf/headers/include/bpf/KernelUtils.h
+@@ -16,12 +16,15 @@
+ 
+ #pragma once
+ 
++#include <errno.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/personality.h>
++#include <sys/syscall.h>
+ #include <sys/system_properties.h>
+ #include <sys/utsname.h>
++#include <unistd.h>
+ 
+ namespace android {
+ namespace bpf {
+@@ -91,6 +94,28 @@ static inline bool isAtLeastKernelVersion(unsigned major, unsigned minor, unsign
+     return kernelVer >= k;
+ }
+ 
++// Returns true iff the running kernel does not implement the bpf(2) system call at all
++// (ie. it predates Linux 3.18, which is far below anything this module officially supports).
++//
++// This is a real runtime probe and deliberately not a version comparison:
++// isAtLeastKernelVersion() above short-circuits to true below minSupportedKernelVer and
++// kernelVer can be overridden through ro.bpf.kver_override, so neither can answer this.
++//
++// A kernel that does implement bpf() rejects the invalid command used below with
++// EINVAL/EPERM/E2BIG/EFAULT, never with ENOSYS, so every eBPF capable kernel keeps
++// taking exactly the same code paths as before.
++static inline bool uncachedIsBpfLessKernel() {
++    const int savedErrno = errno;
++    const bool bpfLess = (syscall(__NR_bpf, -1, nullptr, 0) == -1) && (errno == ENOSYS);
++    errno = savedErrno;
++    return bpfLess;
++}
++
++static inline bool __unused isBpfLessKernel() {
++    static const bool bpfLess = uncachedIsBpfLessKernel();
++    return bpfLess;
++}
++
+ static inline bool isKernelVersion(unsigned major, unsigned minor) {
+     return isAtLeastKernelVersion(major, minor) && !isAtLeastKernelVersion(major, minor + 1);
+ }

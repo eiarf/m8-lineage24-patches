@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: M8 LOS24 port <m8-los24-port@localhost>
+Date: Thu, 10 Dec 2026 19:17:59 +0000
+Subject: [PATCH] libprocessgroup: wait for and remove process groups without
+ cgroup.events
+
+KillProcessGroup() waits for a process group to become empty by polling
+cgroup.events, which only exists on cgroup v2. When the process groups
+live in the cgroup v1 fallback hierarchy used on kernels without cgroup
+v2, opening that file fails and the function returns -1 right after
+sending the signal: nothing waits for the processes to die and the
+uid_<uid>/pid_<pid> cgroup is never removed, so init never sees a
+service's cgroup as empty and one kernel cgroup leaks per process
+start.
+
+If cgroup.events does not exist but cgroup.procs does, check
+cgroup.procs every 5ms instead (the same interval the existing poll()
+error path uses) and then remove the cgroup as usual. Behaviour on
+cgroup v2 is unchanged.
+
+Needed for Android 17 on kernel 3.4; this is what makes shutdown and
+service restarts take the normal path instead of the reboot shortcut
+of LineageOS-UL system/core 936b75b8a6 ("reboot must be fast on legacy
+too").
+---
+ libprocessgroup/processgroup.cpp | 63 ++++++++++++++++++++++++++------
+ 1 file changed, 51 insertions(+), 12 deletions(-)
+
+diff --git a/libprocessgroup/processgroup.cpp b/libprocessgroup/processgroup.cpp
+index 7648c2109..4061cd5e9 100644
+--- a/libprocessgroup/processgroup.cpp
++++ b/libprocessgroup/processgroup.cpp
+@@ -561,6 +561,22 @@ static populated_status cgroupIsPopulated(int events_fd) {
+         populated_status::populated : populated_status::not_populated;
+ }
+ 
++// cgroup v1 has no cgroup.events file. A v1 cgroup is populated as long as its cgroup.procs file
++// lists at least one process.
++static populated_status cgroupIsPopulatedLegacy(const std::string& procs_path) {
++    std::string content;
++    if (!android::base::ReadFileToString(procs_path, &content)) {
++        // The cgroup is already gone, so there is nothing left in it.
++        if (errno == ENOENT) return populated_status::not_populated;
++        PLOG(ERROR) << "Could not read " << procs_path;
++        return populated_status::error;
++    }
++
++    return content.find_first_not_of(" \n") == std::string::npos
++                   ? populated_status::not_populated
++                   : populated_status::populated;
++}
++
+ // The default timeout of 2200ms comes from the default number of retries in a previous
+ // implementation of this function. The default retry value was 40 for killing and 400 for cgroup
+ // removal with 5ms sleeps between each retry.
+@@ -591,11 +607,26 @@ int KillProcessGroup(
+ 
+     const std::string eventsfile = cgroup_v2_path + '/' + PROCESSGROUP_CGROUP_EVENTS_FILE;
+     android::base::unique_fd events_fd(open(eventsfile.c_str(), O_RDONLY));
+-    if (events_fd.get() == -1) {
++    const int events_errno = errno;
++
++    // On kernels without cgroup v2 the process groups live in a cgroup v1 hierarchy, which has
++    // cgroup.procs but no cgroup.events. Fall back to checking cgroup.procs periodically in that
++    // case so that the processes are still waited for and the cgroup is still removed.
++    const std::string procsfile = cgroup_v2_path + '/' + PROCESSGROUP_CGROUP_PROCS_FILE;
++    const bool legacy_hierarchy = events_fd.get() == -1 && events_errno == ENOENT &&
++                                  access(procsfile.c_str(), F_OK) == 0;
++
++    if (events_fd.get() == -1 && !legacy_hierarchy) {
++        errno = events_errno;
+         PLOG(WARNING) << "Error opening " << eventsfile << " for KillProcessGroup";
+         return -1;
+     }
+ 
++    const auto isPopulated = [&]() {
++        return legacy_hierarchy ? cgroupIsPopulatedLegacy(procsfile)
++                                : cgroupIsPopulated(events_fd.get());
++    };
++
+     struct pollfd fds = {
+         .fd = events_fd,
+         .events = POLLPRI,
+@@ -613,27 +644,35 @@ int KillProcessGroup(
+     int ret;
+     do {
+         populated_status populated;
+-        while ((populated = cgroupIsPopulated(events_fd.get())) == populated_status::populated &&
++        while ((populated = isPopulated()) == populated_status::populated &&
+                std::chrono::steady_clock::now() < until) {
+ 
+             sendSignalToProcessGroup(uid, initialPid, signal);
+             if (once) {
+-                populated = cgroupIsPopulated(events_fd.get());
++                populated = isPopulated();
+                 break;
+             }
+ 
+             const std::chrono::steady_clock::time_point poll_start =
+                     std::chrono::steady_clock::now();
+ 
+-            if (poll_start < until)
+-                ret = TEMP_FAILURE_RETRY(poll(&fds, 1, toMillisec(until - poll_start).count()));
+-
+-            if (ret == -1) {
+-                // Fallback to 5ms sleeps if poll fails
+-                PLOG(ERROR) << "Poll on " << eventsfile << "failed";
+-                const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+-                if (now < until)
+-                    std::this_thread::sleep_for(std::min(5ms, toMillisec(until - now)));
++            if (legacy_hierarchy) {
++                // There is no cgroup.events file to poll on cgroup v1, use 5ms sleeps.
++                if (poll_start < until)
++                    std::this_thread::sleep_for(std::min(5ms, toMillisec(until - poll_start)));
++            } else {
++                if (poll_start < until)
++                    ret = TEMP_FAILURE_RETRY(
++                            poll(&fds, 1, toMillisec(until - poll_start).count()));
++
++                if (ret == -1) {
++                    // Fallback to 5ms sleeps if poll fails
++                    PLOG(ERROR) << "Poll on " << eventsfile << "failed";
++                    const std::chrono::steady_clock::time_point now =
++                            std::chrono::steady_clock::now();
++                    if (now < until)
++                        std::this_thread::sleep_for(std::min(5ms, toMillisec(until - now)));
++                }
+             }
+ 
+             LOG(VERBOSE) << "Waited "

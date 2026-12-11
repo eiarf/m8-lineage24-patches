@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Muse (for eiarf)" <eiarf@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 21:08:44 +0000
+Subject: [PATCH] power: build without the DisplayConfig AIDL on legacy display
+ HALs
+
+PowerHintSession.cpp includes the vendor.qti.hardware.display.config AIDL
+unconditionally, but the library is only linked when
+qtidisplay.headers_namespace is set. Pre-UM platforms (msm8974) have no
+such display HAL. Guard the code and report a fixed 60 Hz there.
+
+Change-Id: Id22c28b6a14fe79784471aeefc5feb70d96bf5a0
+---
+ Android.bp           |  3 +++
+ PowerHintSession.cpp | 11 +++++++++++
+ 2 files changed, 14 insertions(+)
+
+diff --git a/Android.bp b/Android.bp
+index 6579bd3..d9703b7 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -33,6 +33,9 @@ cc_binary {
+     }) + select(soong_config_variable("qtipower", "tap_to_wake_node"), {
+         any @ node: ["-DTAP_TO_WAKE_NODE=\"" + node + "\""],
+         default: [],
++    }) + select(soong_config_variable("qtidisplay", "headers_namespace"), {
++        any @ flag_val: ["-DHAS_DISPLAY_CONFIG_AIDL"],
++        default: [],
+     }),
+ 
+     srcs: [
+diff --git a/PowerHintSession.cpp b/PowerHintSession.cpp
+index 0b04fee..39d0081 100644
+--- a/PowerHintSession.cpp
++++ b/PowerHintSession.cpp
+@@ -6,7 +6,9 @@
+ #define LOG_TAG "QTI PowerHAL"
+ 
+ #include "PowerHintSession.h"
++#ifdef HAS_DISPLAY_CONFIG_AIDL
+ #include <aidl/vendor/qti/hardware/display/config/IDisplayConfig.h>
++#endif
+ #include <android-base/logging.h>
+ #include <android/binder_manager.h>
+ #include <dlfcn.h>
+@@ -17,8 +19,10 @@
+ #include "performance.h"
+ #include "utils.h"
+ 
++#ifdef HAS_DISPLAY_CONFIG_AIDL
+ using aidl::vendor::qti::hardware::display::config::DisplayType;
+ using aidl::vendor::qti::hardware::display::config::IDisplayConfig;
++#endif
+ 
+ #define VENDOR_FEEDBACK_WORKLOAD_TYPE 0x00001601
+ #define VENDOR_FEEDBACK_TOPAPP_NAME 0x00001611
+@@ -208,6 +212,12 @@ bool initTopAppInfo(std::string& topAppName) {
+ }
+ 
+ void initSupportedFps(std::vector<int32_t>& supportedFps) {
++#ifndef HAS_DISPLAY_CONFIG_AIDL
++    // Legacy display HALs (pre-UM platforms) have no DisplayConfig AIDL
++    // service: assume a fixed 60 Hz panel.
++    supportedFps.push_back(60);
++    return;
++#else
+     ndk::SpAIBinder binder(AServiceManager_checkService(
+             "vendor.qti.hardware.display.config.IDisplayConfig/default"));
+     if (binder.get() == nullptr) {
+@@ -228,6 +238,7 @@ void initSupportedFps(std::vector<int32_t>& supportedFps) {
+     std::sort(supportedFps.begin(), supportedFps.end());
+     LOG(INFO) << "Supported display refresh rates: "
+               << printValues(supportedFps, static_cast<int>(supportedFps.size()));
++#endif
+ }
+ 
+ PowerHintSessionImpl::PowerHintSessionImpl(int32_t tgid, int32_t uid,

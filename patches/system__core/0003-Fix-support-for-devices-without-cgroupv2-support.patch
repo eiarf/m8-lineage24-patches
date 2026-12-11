@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Thu, 10 Dec 2026 19:18:12 +0000
+Subject: [PATCH] Fix support for devices without cgroupv2 support
+
+Ported from LineageOS-UL 01036024cd8b8376897b997673be4a2488d32bcc for
+Android 17.
+
+The original change compiled out the createProcessGroup() error path in
+Service::Start() with #if 0, for every kernel. Android 17 changes:
+ - libprocessgroup_setup now mounts a cgroup v1 fallback hierarchy on
+   kernels without cgroup v2, so createProcessGroup() is expected to
+   succeed there and this path should normally not be hit;
+ - the failure is only tolerated when no process group hierarchy is
+   mounted at all (runtime check for cgroup.procs in its root), and it
+   is still logged. On kernels where the hierarchy exists a failing
+   createProcessGroup() stays fatal for the service, as upstream.
+---
+ init/service.cpp | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/init/service.cpp b/init/service.cpp
+index e76128564..a2647bd37 100644
+--- a/init/service.cpp
++++ b/init/service.cpp
+@@ -506,6 +506,16 @@ Result<void> Service::CheckConsole() {
+     return {};
+ }
+ 
++// Returns true if a cgroup hierarchy for process groups is mounted. cgroup.procs exists in the
++// root of a mounted cgroup hierarchy (v1 or v2) but not in the bare mount point.
++static bool ProcessGroupHierarchyAvailable() {
++    std::string root;
++    if (!CgroupGetControllerPath(CGROUPV2_HIERARCHY_NAME, &root)) {
++        return false;
++    }
++    return access((root + "/cgroup.procs").c_str(), F_OK) == 0;
++}
++
+ // Configures the memory cgroup properties for the service.
+ void Service::ConfigureMemcg() {
+     if (swappiness_ != -1) {
+@@ -757,6 +767,15 @@ Result<void> Service::Start() {
+         bool use_memcg = swappiness_ != -1 || soft_limit_in_bytes_ != -1 || limit_in_bytes_ != -1 ||
+                          limit_percent_ != -1 || !limit_property_.empty();
+         errno = -createProcessGroup(uid(), pid_, use_memcg);
++        if (errno != 0 && !ProcessGroupHierarchyAvailable()) {
++            // The kernel could not provide any cgroup hierarchy for process groups (neither
++            // cgroup v2 nor the cgroup v1 fallback of libprocessgroup_setup). The service can
++            // still run, it is then signalled through its POSIX process group only.
++            PLOG(ERROR) << "createProcessGroup(" << uid() << ", " << pid_ << ", " << use_memcg
++                        << ") failed for service '" << name_
++                        << "', starting it without a process cgroup";
++            errno = 0;
++        }
+         if (errno != 0) {
+             Result<void> result = cgroups_activated.Write(kActivatingCgroupsFailed);
+             if (!result.ok()) {

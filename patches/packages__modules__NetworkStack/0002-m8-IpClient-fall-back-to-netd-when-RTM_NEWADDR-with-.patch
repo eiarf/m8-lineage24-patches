@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: muse <muse@local>
+Date: Fri, 11 Dec 2026 05:55:16 +0000
+Subject: [PATCH] m8: IpClient: fall back to netd when RTM_NEWADDR with
+ IFA_FLAGS is rejected
+
+Kernel 3.4 rtnetlink_rcv_msg() returns -EINVAL for any attribute type
+above IFA_MAX (7); IFA_FLAGS (8) only exists since 3.14. DHCP got a lease
+but the address could not be set (E30, IP configuration failure).
+
+Change-Id: If500f8f097f3926a328a237c56ee7835a03fe1aa
+---
+ src/android/net/ip/IpClient.java | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/android/net/ip/IpClient.java b/src/android/net/ip/IpClient.java
+index e5927c0f0..029e60f17 100644
+--- a/src/android/net/ip/IpClient.java
++++ b/src/android/net/ip/IpClient.java
+@@ -3966,7 +3966,10 @@ public class IpClient extends StateMachine {
+                                 0 /* flags */,
+                                 (byte) RT_SCOPE_UNIVERSE /* scope */,
+                                 leaseDuration /* preferred */,
+-                                leaseDuration /* valid */);
++                                leaseDuration /* valid */)
++                                // m8: kernels older than 3.14 reject RTM_NEWADDR carrying
++                                // IFA_FLAGS with EINVAL; fall back to the netd path.
++                                || mInterfaceCtrl.setIPv4Address(ipAddress);
+                     } else {
+                         success = mInterfaceCtrl.setIPv4Address(ipAddress);
+                     }

@@ -1,0 +1,384 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Thu, 10 Dec 2026 19:30:08 +0000
+Subject: [PATCH] Support non-working BPF maps on old BPF-less kernel
+
+Ported from LineageOS-UL 35b91cfa36b66f2b767f885bb387a596664ca482 for
+Android 17 (rewritten).
+
+The original change let every Java user of a BPF map (BpfNetMaps,
+BpfNetMapsReader, NetworkStatsService, ...) live with a null map by
+adding null checks around each access. Android 17 opens far more maps,
+from more places, and almost all of them throw IllegalStateException
+during system_server start-up when the map cannot be opened:
+BpfNetMaps (all of its maps, plus initBpfMaps()), ConnectivityNativeService
+(BpfBitmap), NetworkStatsService, BpfInterfaceMapHelper,
+NetworkStackBpfNetMaps (in every process that asks whether a uid is
+blocked), Tethering BpfCoordinator, ClatCoordinator, DscpPolicyTracker.
+
+What changed: instead of touching all of those call sites, BpfMap itself
+handles the case. When opening the pinned map fails with ENOSYS, i.e.
+the kernel has no bpf(2) system call at all, the BpfMap object is backed
+by an in-process store that is shared by all BpfMap objects opened on
+the same path and implements the same contract as the native accessors
+(BPF_ANY/BPF_NOEXIST/BPF_EXIST, get-next-key iteration, lookups).
+BpfBitmap, which talks to the fd directly, gets the equivalent Java
+fallback, and the three BpfNetMapsUtils readers that rely on kernel
+array maps always having a value tolerate a missing one.
+
+Consequences on such a kernel: firewall chains, uid rules, data saver,
+network permissions, blocked ports etc. are recorded consistently and
+can be read back (so the services start and their APIs keep working),
+but nothing is enforced or accounted by the kernel, and nothing is
+shared between processes.
+
+Any other error than ENOSYS is still thrown, so a missing or
+inaccessible map on an eBPF capable kernel fails exactly as before.
+
+BpfMap.isBpfLessKernel() is added for the few callers that must not
+pretend that eBPF works.
+---
+ .../src/android/net/BpfNetMapsUtils.java      |  12 +-
+ .../android/net/module/util/BpfBitmap.java    |  21 +++
+ .../com/android/net/module/util/BpfMap.java   | 155 ++++++++++++++++--
+ 3 files changed, 168 insertions(+), 20 deletions(-)
+
+diff --git a/framework/src/android/net/BpfNetMapsUtils.java b/framework/src/android/net/BpfNetMapsUtils.java
+index 1760fa7ec2..83e86e0c0b 100644
+--- a/framework/src/android/net/BpfNetMapsUtils.java
++++ b/framework/src/android/net/BpfNetMapsUtils.java
+@@ -216,7 +216,9 @@ public class BpfNetMapsUtils {
+         final long match = getMatchByFirewallChain(chain);
+         try {
+             final U32 config = configurationMap.getValue(UID_RULES_CONFIGURATION_KEY);
+-            return (config.val & match) != 0;
++            // A kernel array map always has a value. It can only be missing from a map that
++            // BpfMap emulates in this process (kernel without bpf()): nothing is enabled then.
++            return config != null && (config.val & match) != 0;
+         } catch (ErrnoException e) {
+             throw new ServiceSpecificException(e.errno,
+                     "Unable to get firewall chain status: " + Os.strerror(e.errno));
+@@ -270,7 +272,9 @@ public class BpfNetMapsUtils {
+         final long uidRuleConfig;
+         final long uidMatch;
+         try {
+-            uidRuleConfig = configurationMap.getValue(UID_RULES_CONFIGURATION_KEY).val;
++            final U32 config = configurationMap.getValue(UID_RULES_CONFIGURATION_KEY);
++            // Null is only possible on a map emulated by BpfMap (kernel without bpf()).
++            uidRuleConfig = (config != null) ? config.val : 0L;
+             final UidOwnerValue value = uidOwnerMap.getValue(new Struct.S32(uid));
+             uidMatch = (value != null) ? value.rule : 0L;
+         } catch (ErrnoException e) {
+@@ -366,7 +370,9 @@ public class BpfNetMapsUtils {
+         throwIfPreT("getDataSaverEnabled is not available on pre-T devices");
+ 
+         try {
+-            return dataSaverEnabledMap.getValue(DATA_SAVER_ENABLED_KEY).val == DATA_SAVER_ENABLED;
++            final U8 config = dataSaverEnabledMap.getValue(DATA_SAVER_ENABLED_KEY);
++            // Null is only possible on a map emulated by BpfMap (kernel without bpf()).
++            return config != null && config.val == DATA_SAVER_ENABLED;
+         } catch (ErrnoException e) {
+             throw new ServiceSpecificException(e.errno, "Unable to get data saver: "
+                     + Os.strerror(e.errno));
+diff --git a/staticlibs/device/com/android/net/module/util/BpfBitmap.java b/staticlibs/device/com/android/net/module/util/BpfBitmap.java
+index 8f45c651a8..ae647c2d99 100644
+--- a/staticlibs/device/com/android/net/module/util/BpfBitmap.java
++++ b/staticlibs/device/com/android/net/module/util/BpfBitmap.java
+@@ -49,6 +49,22 @@ public class BpfBitmap {
+         mMapFd = mBpfMap.getFd();
+     }
+ 
++    // Same as nativeGet(), for a map that BpfMap emulates in this process because the kernel
++    // has no bpf() system call: there is no fd, mMapFd is -1.
++    private boolean emulatedGet(int index) throws ErrnoException {
++        final Struct.S64 value = mBpfMap.getValue(new Struct.S32(index >> 6));
++        return value != null && ((value.val >>> (index & 63)) & 1L) != 0;
++    }
++
++    // Same as nativeSet(), see emulatedGet().
++    private void emulatedSet(int index, boolean set) throws ErrnoException {
++        final Struct.S32 key = new Struct.S32(index >> 6);
++        final Struct.S64 oldValue = mBpfMap.getValue(key);
++        final long bits = (oldValue != null) ? oldValue.val : 0L;
++        final long mask = 1L << (index & 63);
++        mBpfMap.updateEntry(key, new Struct.S64(set ? (bits | mask) : (bits & ~mask)));
++    }
++
+     // Returns > 0 if bit is set, 0 if not set, < 0 on error (negative errno).
+     @CriticalNative
+     private static native int nativeGet(int fd, int index);
+@@ -64,6 +80,7 @@ public class BpfBitmap {
+      */
+     public boolean get(int index) throws ErrnoException  {
+         if (index < 0) return false;
++        if (mMapFd < 0) return emulatedGet(index);
+ 
+         final int ret = nativeGet(mMapFd, index);
+         if (ret < 0) {
+@@ -80,6 +97,10 @@ public class BpfBitmap {
+      */
+     public void set(int index, boolean set) throws ErrnoException {
+         if (index < 0) throw new IllegalArgumentException("Index out of bounds.");
++        if (mMapFd < 0) {
++            emulatedSet(index, set);
++            return;
++        }
+ 
+         final int ret = nativeSet(mMapFd, index, set);
+         if (ret < 0) {
+diff --git a/staticlibs/device/com/android/net/module/util/BpfMap.java b/staticlibs/device/com/android/net/module/util/BpfMap.java
+index 5488706533..dbb9df7c84 100644
+--- a/staticlibs/device/com/android/net/module/util/BpfMap.java
++++ b/staticlibs/device/com/android/net/module/util/BpfMap.java
+@@ -18,6 +18,7 @@ package com.android.net.module.util;
+ import static android.system.OsConstants.EBUSY;
+ import static android.system.OsConstants.EEXIST;
+ import static android.system.OsConstants.ENOENT;
++import static android.system.OsConstants.ENOSYS;
+ 
+ import android.os.Build;
+ import android.os.ParcelFileDescriptor;
+@@ -30,8 +31,11 @@ import androidx.annotation.RequiresApi;
+ 
+ import dalvik.annotation.optimization.FastNative;
+ 
++import java.io.IOException;
++import java.util.HashMap;
+ import java.util.NoSuchElementException;
+ import java.util.Objects;
++import java.util.TreeMap;
+ import java.util.concurrent.ConcurrentHashMap;
+ 
+ /**
+@@ -64,15 +68,79 @@ public class BpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V>
+     private static final int BPF_NOEXIST = 1;
+     private static final int BPF_EXIST = 2;
+ 
++    // Null iff this map is emulated in this process, see mEmulatedMap.
++    @Nullable
+     private final ParcelFileDescriptor mMapFd;
++    // Non-null iff the kernel has no bpf(2) system call at all, see isBpfLessKernel().
++    // There is no kernel map (and no bpf program that could use one) in that case, so the
++    // content is kept in this process instead: users of the map keep working on consistent
++    // state rather than failing to start, but nothing stored here is enforced or accounted
++    // by the kernel, and nothing is shared with other processes.
++    @Nullable
++    private final TreeMap<byte[], byte[]> mEmulatedMap;
+     private final Class<K> mKeyClass;
+     private final Class<V> mValueClass;
+     private final int mKeySize;
+     private final int mValueSize;
+ 
+     // The following is (ab)used by BpfBitmap.java
++    // Returns -1 if this map is emulated in this process (kernel without bpf() system call).
+     /* package */ int getFd() {
+-        return mMapFd.getFd();
++        return (mMapFd != null) ? mMapFd.getFd() : -1;
++    }
++
++    // Content of the maps emulated in this process, indexed by map path. The map of maps is
++    // guarded by itself, the content of each map is guarded by that map's TreeMap.
++    private static final HashMap<String, TreeMap<byte[], byte[]>> sEmulatedMaps = new HashMap<>();
++
++    // Null until the first call to isBpfLessKernel().
++    private static volatile Boolean sIsBpfLessKernel = null;
++
++    /**
++     * Returns true iff the running kernel does not implement the bpf(2) system call at all.
++     *
++     * This is a runtime probe, not a kernel version check: a kernel that implements bpf()
++     * answers the lookup of the empty path with ENOENT (or another error), never with ENOSYS.
++     */
++    public static boolean isBpfLessKernel() {
++        final Boolean cached = sIsBpfLessKernel;
++        if (cached != null) return cached;
++
++        boolean bpfLess = false;
++        try {
++            // The empty path cannot be a pinned map: this is expected to always throw.
++            final int fd = nativeBpfFdGet("", BPF_F_RDONLY, 0 /* keySize */, 0 /* valueSize */);
++            try {
++                ParcelFileDescriptor.adoptFd(fd).close();
++            } catch (IOException e) {
++                // Nothing to do, the fd is gone either way.
++            }
++        } catch (ErrnoException e) {
++            bpfLess = (e.errno == ENOSYS);
++        }
++        sIsBpfLessKernel = bpfLess;
++        return bpfLess;
++    }
++
++    // Unsigned lexicographic order, only needed to give emulated maps a stable iteration order.
++    private static int compareKeys(byte[] a, byte[] b) {
++        final int len = Math.min(a.length, b.length);
++        for (int i = 0; i < len; i++) {
++            final int diff = (a[i] & 0xff) - (b[i] & 0xff);
++            if (diff != 0) return diff;
++        }
++        return a.length - b.length;
++    }
++
++    private static TreeMap<byte[], byte[]> getEmulatedMap(@NonNull String path) {
++        synchronized (sEmulatedMaps) {
++            TreeMap<byte[], byte[]> map = sEmulatedMaps.get(path);
++            if (map == null) {
++                map = new TreeMap<>(BpfMap::compareKeys);
++                sEmulatedMaps.put(path, map);
++            }
++            return map;
++        }
+     }
+ 
+     private static ConcurrentHashMap<Pair<String, Integer>, ParcelFileDescriptor> sFdCache =
+@@ -124,7 +192,66 @@ public class BpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V>
+         mValueClass = value;
+         mKeySize = Struct.getSize(key);
+         mValueSize = Struct.getSize(value);
+-        mMapFd = cachedBpfFdGet(path, flag, mKeySize, mValueSize);
++        ParcelFileDescriptor mapFd = null;
++        TreeMap<byte[], byte[]> emulatedMap = null;
++        try {
++            mapFd = cachedBpfFdGet(path, flag, mKeySize, mValueSize);
++        } catch (ErrnoException e) {
++            // ENOSYS means the kernel has no bpf() system call (see isBpfLessKernel()), which
++            // is the only case where the map is emulated. Any other failure, in particular a
++            // map that is missing or inaccessible on an eBPF capable kernel, is still an error.
++            if (e.errno != ENOSYS) throw e;
++            emulatedMap = getEmulatedMap(Objects.requireNonNull(path));
++        }
++        mMapFd = mapFd;
++        mEmulatedMap = emulatedMap;
++    }
++
++    private void writeToMapEntry(byte[] key, byte[] value, int flags) throws ErrnoException {
++        if (mEmulatedMap == null) {
++            nativeWriteToMapEntry(mMapFd.getFd(), key, value, flags);
++            return;
++        }
++        synchronized (mEmulatedMap) {
++            final boolean exists = mEmulatedMap.containsKey(key);
++            if (exists && flags == BPF_NOEXIST) throw new ErrnoException("writeToMapEntry", EEXIST);
++            if (!exists && flags == BPF_EXIST) throw new ErrnoException("writeToMapEntry", ENOENT);
++            mEmulatedMap.put(key, value);
++        }
++    }
++
++    private boolean deleteMapEntry(byte[] key) throws ErrnoException {
++        if (mEmulatedMap == null) return nativeDeleteMapEntry(mMapFd.getFd(), key);
++        synchronized (mEmulatedMap) {
++            return mEmulatedMap.remove(key) != null;
++        }
++    }
++
++    // Same contract as nativeGetNextMapKey().
++    private boolean getNextMapKey(@Nullable byte[] key, byte[] nextKey) throws ErrnoException {
++        if (mEmulatedMap == null) return nativeGetNextMapKey(mMapFd.getFd(), key, nextKey);
++        synchronized (mEmulatedMap) {
++            final byte[] next;
++            if (key == null || !mEmulatedMap.containsKey(key)) {
++                next = mEmulatedMap.isEmpty() ? null : mEmulatedMap.firstKey();
++            } else {
++                next = mEmulatedMap.higherKey(key);
++            }
++            if (next == null) return false;
++            System.arraycopy(next, 0, nextKey, 0, Math.min(next.length, nextKey.length));
++            return true;
++        }
++    }
++
++    // Same contract as nativeFindMapEntry().
++    private boolean findMapEntry(byte[] key, byte[] value) throws ErrnoException {
++        if (mEmulatedMap == null) return nativeFindMapEntry(mMapFd.getFd(), key, value);
++        synchronized (mEmulatedMap) {
++            final byte[] found = mEmulatedMap.get(key);
++            if (found == null) return false;
++            System.arraycopy(found, 0, value, 0, Math.min(found.length, value.length));
++            return true;
++        }
+     }
+ 
+     /**
+@@ -144,7 +271,7 @@ public class BpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V>
+      */
+     @Override
+     public void updateEntry(K key, V value) throws ErrnoException {
+-        nativeWriteToMapEntry(mMapFd.getFd(), key.writeToBytes(), value.writeToBytes(), BPF_ANY);
++        writeToMapEntry(key.writeToBytes(), value.writeToBytes(), BPF_ANY);
+     }
+ 
+     /**
+@@ -155,8 +282,7 @@ public class BpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V>
+     public void insertEntry(K key, V value)
+             throws ErrnoException, IllegalStateException {
+         try {
+-            nativeWriteToMapEntry(mMapFd.getFd(), key.writeToBytes(), value.writeToBytes(),
+-                    BPF_NOEXIST);
++            writeToMapEntry(key.writeToBytes(), value.writeToBytes(), BPF_NOEXIST);
+         } catch (ErrnoException e) {
+             if (e.errno == EEXIST) throw new IllegalStateException(key + " already exists");
+ 
+@@ -172,8 +298,7 @@ public class BpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V>
+     public void replaceEntry(K key, V value)
+             throws ErrnoException, NoSuchElementException {
+         try {
+-            nativeWriteToMapEntry(mMapFd.getFd(), key.writeToBytes(), value.writeToBytes(),
+-                    BPF_EXIST);
++            writeToMapEntry(key.writeToBytes(), value.writeToBytes(), BPF_EXIST);
+         } catch (ErrnoException e) {
+             if (e.errno == ENOENT) throw new NoSuchElementException(key + " not found");
+ 
+@@ -191,15 +316,13 @@ public class BpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V>
+     public boolean insertOrReplaceEntry(K key, V value)
+             throws ErrnoException {
+         try {
+-            nativeWriteToMapEntry(mMapFd.getFd(), key.writeToBytes(), value.writeToBytes(),
+-                    BPF_NOEXIST);
++            writeToMapEntry(key.writeToBytes(), value.writeToBytes(), BPF_NOEXIST);
+             return true;   /* insert succeeded */
+         } catch (ErrnoException e) {
+             if (e.errno != EEXIST) throw e;
+         }
+         try {
+-            nativeWriteToMapEntry(mMapFd.getFd(), key.writeToBytes(), value.writeToBytes(),
+-                    BPF_EXIST);
++            writeToMapEntry(key.writeToBytes(), value.writeToBytes(), BPF_EXIST);
+             return false;   /* replace succeeded */
+         } catch (ErrnoException e) {
+             if (e.errno != ENOENT) throw e;
+@@ -216,15 +339,13 @@ public class BpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V>
+     /** Remove existing key from eBpf map. Return false if map was not modified. */
+     @Override
+     public boolean deleteEntry(K key) throws ErrnoException {
+-        return nativeDeleteMapEntry(mMapFd.getFd(), key.writeToBytes());
++        return deleteMapEntry(key.writeToBytes());
+     }
+ 
+     private K getNextKeyInternal(@Nullable K key) throws ErrnoException {
+         byte[] rawKey = new byte[mKeySize];
+ 
+-        if (!nativeGetNextMapKey(mMapFd.getFd(),
+-                                 key == null ? null : key.writeToBytes(),
+-                                 rawKey)) return null;
++        if (!getNextMapKey(key == null ? null : key.writeToBytes(), rawKey)) return null;
+ 
+         return Struct.parse(mKeyClass, rawKey);
+     }
+@@ -253,7 +374,7 @@ public class BpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V>
+         Objects.requireNonNull(key);
+ 
+         byte[] rawValue = new byte[mValueSize];
+-        return nativeFindMapEntry(mMapFd.getFd(), key.writeToBytes(), rawValue);
++        return findMapEntry(key.writeToBytes(), rawValue);
+     }
+ 
+     /** Retrieve a value from the map. Return null if there is no such key. */
+@@ -262,7 +383,7 @@ public class BpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V>
+         Objects.requireNonNull(key);
+ 
+         byte[] rawValue = new byte[mValueSize];
+-        if (!nativeFindMapEntry(mMapFd.getFd(), key.writeToBytes(), rawValue)) return null;
++        if (!findMapEntry(key.writeToBytes(), rawValue)) return null;
+ 
+         return Struct.parse(mValueClass, rawValue);
+     }

@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Muse (for eiarf)" <eiarf@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 20:10:23 +0000
+Subject: [PATCH] build: Add support for device tree in boot.img (QCDT --dt),
+ ported to Android 17
+
+Port of LineageOS 21 commit caec12b1 (David Ng et al.): pass --dt dt.img to
+mkbootimg for boot and recovery when BOARD_KERNEL_SEPARATED_DT is true, and
+carry it through target-files (BOOT/dt, RECOVERY/dt) for releasetools.
+LineageOS 24 dropped this; without it boot.img has no device tree and a
+msm8974 bootloader cannot start the kernel.
+
+Change-Id: I9fc699db0d9a715279603795c25c4e07a9ad70b4
+---
+ core/Makefile                | 24 ++++++++++++++++++++----
+ tools/releasetools/common.py |  5 +++++
+ 2 files changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/core/Makefile b/core/Makefile
+index 65c45cb835..557541ae39 100644
+--- a/core/Makefile
++++ b/core/Makefile
+@@ -1350,6 +1350,12 @@ else ifndef BUILDING_VENDOR_BOOT_IMAGE # && BOARD_USES_GENERIC_KERNEL_IMAGE != t
+   endif
+ endif # BUILDING_VENDOR_BOOT_IMAGE == "" && BOARD_USES_GENERIC_KERNEL_IMAGE != true
+ 
++ifeq ($(strip $(BOARD_KERNEL_SEPARATED_DT)),true)
++  INSTALLED_DTIMAGE_TARGET := $(PRODUCT_OUT)/dt.img
++  INTERNAL_BOOTIMAGE_ARGS += --dt $(INSTALLED_DTIMAGE_TARGET)
++  BOOTIMAGE_EXTRA_DEPS    := $(INSTALLED_DTIMAGE_TARGET)
++endif
++
+ # Define these only if we are building boot
+ ifdef BUILDING_BOOT_IMAGE
+ INSTALLED_BOOTIMAGE_TARGET := $(BUILT_BOOTIMAGE_TARGET)
+@@ -1370,7 +1376,7 @@ define build_boot_board_avb_enabled
+   $(call build_boot_from_kernel_avb_enabled,$(1),$(kernel))
+ endef
+ 
+-$(INSTALLED_BOOTIMAGE_TARGET): $(MKBOOTIMG) $(AVBTOOL) $(INTERNAL_BOOTIMAGE_FILES) $(BOARD_AVB_BOOT_KEY_PATH)
++$(INSTALLED_BOOTIMAGE_TARGET): $(MKBOOTIMG) $(AVBTOOL) $(INTERNAL_BOOTIMAGE_FILES) $(BOARD_AVB_BOOT_KEY_PATH) $(BOOTIMAGE_EXTRA_DEPS)
+ 	$(call pretty,"Target boot image: $@")
+ 	$(call build_boot_board_avb_enabled,$@)
+ 
+@@ -1392,7 +1398,7 @@ define build_boot_novboot
+   $(call assert-max-image-size,$1,$(call get-bootimage-partition-size,$(1),boot))
+ endef
+ 
+-$(INSTALLED_BOOTIMAGE_TARGET): $(MKBOOTIMG) $(INTERNAL_BOOTIMAGE_FILES)
++$(INSTALLED_BOOTIMAGE_TARGET): $(MKBOOTIMG) $(INTERNAL_BOOTIMAGE_FILES) $(BOOTIMAGE_EXTRA_DEPS)
+ 	$(call pretty,"Target boot image: $@")
+ 	$(call build_boot_novboot,$@)
+ 
+@@ -2712,6 +2718,10 @@ INTERNAL_RECOVERYIMAGE_ARGS := --ramdisk $(recovery_ramdisk)
+ 
+ ifneq (truetrue,$(strip $(BUILDING_VENDOR_BOOT_IMAGE))$(strip $(BOARD_USES_RECOVERY_AS_BOOT)))
+ INTERNAL_RECOVERYIMAGE_ARGS += $(addprefix --second ,$(INSTALLED_2NDBOOTLOADER_TARGET))
++ifeq ($(strip $(BOARD_KERNEL_SEPARATED_DT)),true)
++  INTERNAL_RECOVERYIMAGE_ARGS += --dt $(INSTALLED_DTIMAGE_TARGET)
++  RECOVERYIMAGE_EXTRA_DEPS    := $(INSTALLED_DTIMAGE_TARGET)
++endif
+ # Assumes this has already been stripped
+ ifneq (true,$(BOARD_EXCLUDE_KERNEL_FROM_RECOVERY_IMAGE))
+ ifdef INTERNAL_KERNEL_CMDLINE
+@@ -2825,7 +2835,7 @@ endif
+ ifeq ($(BOARD_USES_RECOVERY_AS_BOOT),true)
+ ifndef BOARD_CUSTOM_BOOTIMG_MK
+ $(foreach b,$(INSTALLED_BOOTIMAGE_TARGET), $(eval $(call add-dependency,$(b),$(call bootimage-to-kernel,$(b)))))
+-$(INSTALLED_BOOTIMAGE_TARGET): $(recoveryimage-deps)
++$(INSTALLED_BOOTIMAGE_TARGET): $(recoveryimage-deps) $(RECOVERYIMAGE_EXTRA_DEPS)
+ 	$(call pretty,"Target boot image from recovery: $@")
+ 	$(call build-recoveryimage-target, $@, $(PRODUCT_OUT)/$(subst .img,,$(subst boot,kernel,$(notdir $@))))
+ endif # BOARD_CUSTOM_BOOTIMG_MK
+@@ -2837,7 +2847,7 @@ UNMOUNTED_NOTICE_VENDOR_DEPS+= $(INSTALLED_BOOTIMAGE_TARGET)
+ endif # BOARD_USES_RECOVERY_AS_BOOT
+ 
+ ifndef BOARD_CUSTOM_BOOTIMG_MK
+-$(INSTALLED_RECOVERYIMAGE_TARGET): $(recoveryimage-deps)
++$(INSTALLED_RECOVERYIMAGE_TARGET): $(recoveryimage-deps) $(RECOVERYIMAGE_EXTRA_DEPS)
+ 	$(call build-recoveryimage-target, $@, \
+ 	  $(if $(filter true, $(BOARD_EXCLUDE_KERNEL_FROM_RECOVERY_IMAGE)),, $(recovery_kernel)))
+ else
+@@ -6787,6 +6797,9 @@ endif
+ ifdef INSTALLED_DTBIMAGE_TARGET
+ 	cp $(INSTALLED_DTBIMAGE_TARGET) $(zip_root)/$(PRIVATE_RECOVERY_OUT)/dtb
+ endif
++ifeq ($(strip $(BOARD_KERNEL_SEPARATED_DT)),true)
++	cp $(INSTALLED_DTIMAGE_TARGET) $(zip_root)/$(PRIVATE_RECOVERY_OUT)/dt
++endif
+ ifneq (true,$(BOARD_EXCLUDE_KERNEL_FROM_RECOVERY_IMAGE))
+ ifdef INTERNAL_KERNEL_CMDLINE
+ 	echo "$(INTERNAL_KERNEL_CMDLINE)" > $(zip_root)/$(PRIVATE_RECOVERY_OUT)/cmdline
+@@ -6819,6 +6832,9 @@ endif
+ ifdef INSTALLED_DTBIMAGE_TARGET
+ 	cp $(INSTALLED_DTBIMAGE_TARGET) $(zip_root)/BOOT/dtb
+ endif
++ifeq ($(strip $(BOARD_KERNEL_SEPARATED_DT)),true)
++	cp $(INSTALLED_DTIMAGE_TARGET) $(zip_root)/BOOT/dt
++endif
+ ifdef BOARD_KERNEL_BASE
+ 	echo "$(BOARD_KERNEL_BASE)" > $(zip_root)/BOOT/base
+ endif
+diff --git a/tools/releasetools/common.py b/tools/releasetools/common.py
+index fef646f3ae..8bb185c555 100644
+--- a/tools/releasetools/common.py
++++ b/tools/releasetools/common.py
+@@ -1798,6 +1798,11 @@ def _BuildBootableImage(image_name, sourcedir, fs_config_file,
+   if kernel_path is not None:
+     cmd.extend(["--kernel", kernel_path])
+ 
++  fn = os.path.join(sourcedir, "dt")
++  if os.access(fn, os.F_OK):
++    cmd.append("--dt")
++    cmd.append(fn)
++
+   fn = os.path.join(sourcedir, "second")
+   if os.access(fn, os.F_OK):
+     cmd.append("--second")

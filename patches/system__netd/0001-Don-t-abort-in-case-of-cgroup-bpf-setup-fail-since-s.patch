@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Thu, 10 Dec 2026 19:32:09 +0000
+Subject: [PATCH] Don't abort in case of cgroup/bpf setup fail, since some
+ devices dont have BPF
+
+Ported from LineageOS-UL c120d2238b9eaae6b47f26fe3fa986dcd1d063ab and
+d879e7ffdeec9223c9eb9784abe16754193e49b7 (ChonDoit, "Support no-bpf
+usecase") for Android 17 (rewritten).
+
+The original changes commented out two exit() calls for every device:
+after libnetd_updatable_init() failed in main.cpp, and after
+BandwidthController::enableBandwidthControl() failed in Controllers.cpp.
+
+What changed for Android 17:
+ - a runtime probe, android::net::isBpfLessKernel() in the new
+   BpfLessKernel.h (bpf() answering ENOSYS), decides whether the kernel
+   has no eBPF at all. Every relaxation below is limited to that case;
+   on any other kernel netd exits exactly as before.
+ - main.cpp: libnetd_updatable_init() no longer fails on such a kernel
+   (handled in packages/modules/Connectivity), so its exit() is kept.
+   The lookup of the cgroup v2 root that precedes it is tolerated
+   instead, since the path is only used to attach bpf programs.
+ - BandwidthController: the reason enableBandwidthControl() failed is
+   that the static ruleset contains four '-m bpf --object-pinned' rules,
+   which need xt_bpf and the pinned programs. They are left out on such
+   a kernel so that the rest of the ruleset still loads.
+ - Controllers.cpp: if the ruleset still cannot be loaded on such a
+   kernel (another missing netfilter feature), the error is logged and
+   netd keeps running instead of exiting.
+---
+ server/BandwidthController.cpp | 18 +++++++++++++++
+ server/BpfLessKernel.h         | 42 ++++++++++++++++++++++++++++++++++
+ server/Controllers.cpp         |  9 +++++++-
+ server/main.cpp                |  6 ++++-
+ 4 files changed, 73 insertions(+), 2 deletions(-)
+ create mode 100644 server/BpfLessKernel.h
+
+diff --git a/server/BandwidthController.cpp b/server/BandwidthController.cpp
+index 8a967387..8e913417 100644
+--- a/server/BandwidthController.cpp
++++ b/server/BandwidthController.cpp
+@@ -22,6 +22,7 @@
+  * If they ever were to allow it, then netd/ would need some tweaking.
+  */
+ 
++#include <algorithm>
+ #include <ctype.h>
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -49,6 +50,7 @@
+ 
+ #include <netdutils/Syscalls.h>
+ #include "BandwidthController.h"
++#include "BpfLessKernel.h"
+ #include "Controllers.h"
+ #include "FirewallController.h" /* For makeCriticalCommands */
+ #include "Fwmark.h"
+@@ -252,6 +254,22 @@ std::vector<std::string> getBasicAccountingCommands() {
+             ("-A bw_mangle_POSTROUTING -m bpf --object-pinned " XT_BPF_EGRESS_PROG_PATH),
+             COMMIT_AND_CLOSE};
+     // clang-format on
++
++    // A kernel without the bpf() system call has neither the xt_bpf match nor the pinned
++    // programs it refers to, and a single rule that cannot be loaded makes iptables-restore
++    // reject the whole table. Leave only those rules out: the rest of the ruleset (quota and
++    // alert chains, IPsec and clat handling) is still installed. The penalty/happy box then
++    // match nothing and there is no xt_bpf interface accounting on such a kernel.
++    if (android::net::isBpfLessKernel()) {
++        ipt_basic_accounting_commands.erase(
++                std::remove_if(ipt_basic_accounting_commands.begin(),
++                               ipt_basic_accounting_commands.end(),
++                               [](const std::string& command) {
++                                   return command.find("-m bpf --object-pinned") !=
++                                          std::string::npos;
++                               }),
++                ipt_basic_accounting_commands.end());
++    }
+     return ipt_basic_accounting_commands;
+ }
+ 
+diff --git a/server/BpfLessKernel.h b/server/BpfLessKernel.h
+new file mode 100644
+index 00000000..0119ecb7
+--- /dev/null
++++ b/server/BpfLessKernel.h
+@@ -0,0 +1,42 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++#include <errno.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++namespace android {
++namespace net {
++
++// Returns true iff the running kernel does not implement the bpf(2) system call at all
++// (ie. it predates Linux 3.18). This is a runtime probe, not a kernel version check: a kernel
++// that implements bpf() rejects the invalid command used here with EINVAL/EPERM/E2BIG/EFAULT,
++// never with ENOSYS. It mirrors android::bpf::isBpfLessKernel() in
++// packages/modules/Connectivity/bpf/headers/include/bpf/KernelUtils.h, which netd cannot include.
++inline bool isBpfLessKernel() {
++    static const bool bpfLess = [] {
++        const int savedErrno = errno;
++        const bool ret = (syscall(__NR_bpf, -1, nullptr, 0) == -1) && (errno == ENOSYS);
++        errno = savedErrno;
++        return ret;
++    }();
++    return bpfLess;
++}
++
++}  // namespace net
++}  // namespace android
+diff --git a/server/Controllers.cpp b/server/Controllers.cpp
+index 8a2c3be3..4234a39a 100644
+--- a/server/Controllers.cpp
++++ b/server/Controllers.cpp
+@@ -26,6 +26,7 @@
+ #define LOG_TAG "Netd"
+ #include <log/log.h>
+ 
++#include "BpfLessKernel.h"
+ #include "ConnmarkFlags.h"
+ #include "Controllers.h"
+ #include "IdletimerController.h"
+@@ -335,7 +336,13 @@ void Controllers::init() {
+         // As such simply exit netd.  This may crash loop the system, but by failing
+         // to bootup we will trigger rollback and thus this offers us protection against
+         // a mainline update breaking things.
+-        exit(2);
++        //
++        // The exception is a kernel without the bpf() system call: the ruleset contains no
++        // bpf rules there (see getBasicAccountingCommands()), so a failure means that this
++        // very old kernel lacks some other netfilter feature. Network accounting does not
++        // come from these rules on such a kernel, and without netd there is no networking at
++        // all, so keep going after having logged the error above.
++        if (!isBpfLessKernel()) exit(2);
+     }
+     gLog.info("Enabling bandwidth control: %" PRId64 "us", s.getTimeAndResetUs());
+ 
+diff --git a/server/main.cpp b/server/main.cpp
+index be9a1d03..d5d989d0 100644
+--- a/server/main.cpp
++++ b/server/main.cpp
+@@ -40,6 +40,7 @@
+ #include <netdutils/Stopwatch.h>
+ #include <processgroup/processgroup.h>
+ 
++#include "BpfLessKernel.h"
+ #include "Controllers.h"
+ #include "FwmarkServer.h"
+ #include "MDnsService.h"
+@@ -142,7 +143,10 @@ int main(const int argc, const char* argv[]) {
+     std::string cg2_path;
+     if (!CgroupGetControllerPath(CGROUPV2_HIERARCHY_NAME, &cg2_path)) {
+         ALOGE("Failed to find cgroup v2 root %s", strerror(errno));
+-        exit(1);
++        // The cgroup v2 root is only needed to attach bpf programs to it. A kernel without
++        // the bpf() system call cannot do that anyway (and usually has no cgroup v2 either):
++        // libnetd_updatable_init() does not use the path there.
++        if (!android::net::isBpfLessKernel()) exit(1);
+     }
+ 
+     if (libnetd_updatable_init(cg2_path.c_str())) {

@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: m8 bring-up <m8@localhost>
+Date: Fri, 11 Dec 2026 10:37:02 +0000
+Subject: [PATCH] linker: allow text relocations on this legacy 32-bit device
+
+libmmjpeg.so (proprietary camera JPEG encoder, msm8974) has DT_TEXTREL and is
+dlopen()ed by cameraserver; with target sdk >= 23 the linker refuses it
+("has text relocations"), so HAL1 takePicture never delivers a JPEG and the
+app gets CAMERA_ERROR_UNKNOWN (E42). Behaviour per AOSP bionic e4ad91f86a47
+("Remove text-relocs support for apps targeting M+"); this restores the
+pre-M behaviour with a warning. Own change, no reference patch used.
+
+Change-Id: Iaaa998f4992943e55ee578d2651e44104a312603
+---
+ linker/linker.cpp | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/linker/linker.cpp b/linker/linker.cpp
+index 3add30a2c..1f2043d51 100644
+--- a/linker/linker.cpp
++++ b/linker/linker.cpp
+@@ -3477,9 +3477,11 @@ bool soinfo::link_image(const SymbolLookupList& lookup_list, soinfo* local_group
+ 
+ #if !defined(__LP64__)
+   if (has_text_relocations) {
+-    if (DL_ERROR_AFTER(23, "\"%s\" has text relocations", get_realpath())) {
+-      return false;
+-    }
++    // M8 (msm8974, 32-bit only): the proprietary camera JPEG encoder
++    // /vendor/lib/libmmjpeg.so has text relocations and is dlopen()ed by cameraserver.
++    // Upstream refuses such a library for target sdk >= 23, which makes every HAL1
++    // takePicture() fail (E42). Warn instead of failing.
++    DL_WARN("\"%s\" has text relocations (allowed on this legacy device)", get_realpath());
+     add_dlwarning(get_realpath(), "text relocations");
+     // Make segments writable to allow text relocations to work properly. We will later call
+     // phdr_table_protect_segments() after all of them are applied.

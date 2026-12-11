@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Muse (for eiarf)" <eiarf@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:23:55 +0000
+Subject: [PATCH] fsgen: skip vendor/product image variants routed to the
+ system partition
+
+On devices without a vendor partition (vendor in system/vendor),
+PartitionTag() returns "system" for SoC-specific modules. fsgen then
+adds them to the generated system image, which can only depend on the
+core variant:
+  dependency "android.hardware.health@2.1-impl" of
+  "lineage_m8_generated_system_image" missing variant: os:android,arch:arm_armv7-a-neon
+The generated image is analysis-only here (USE_SOONG_DEFINED_SYSTEM_IMAGE
+is not set); Make keeps installing these modules to system/vendor.
+
+Change-Id: I625b97af079c3ea9be88adecc1046892f3cee743
+---
+ fsgen/fsgen_mutators.go | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/fsgen/fsgen_mutators.go b/fsgen/fsgen_mutators.go
+index 080cb39dc..29f789a93 100644
+--- a/fsgen/fsgen_mutators.go
++++ b/fsgen/fsgen_mutators.go
+@@ -454,6 +454,12 @@ func collectDepsMutator(mctx android.BottomUpMutatorContext) {
+ 			android.RamdiskVariation,
+ 			android.VendorRamdiskVariation,
+ 			android.RecoveryVariation,
++			// Devices without a vendor partition (TARGET_COPY_OUT_VENDOR := system/vendor)
++			// report "system" for SoC-specific modules, but those modules only have a
++			// vendor image variant, which the generated system image cannot depend on.
++			// Make still installs them to system/vendor.
++			android.VendorVariation,
++			android.ProductVariation,
+ 		})
+ 		if isEligibleForFsDeps(mctx) && !systemPartitionFalsePositive {
+ 			appendDepIfAppropriate(mctx, fsGenState.fsDeps[installPartition], installPartition, android.NativeBridgeDisabled, mctx.ModuleName())

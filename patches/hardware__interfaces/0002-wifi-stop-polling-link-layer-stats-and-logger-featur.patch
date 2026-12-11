@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Muse (for eiarf)" <eiarf@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 13:04:24 +0000
+Subject: [PATCH] wifi: stop polling link layer stats and logger features the
+ driver refuses
+
+On the HTC One M8 (prima/pronto WCN3680, kernel 3.4) the driver advertises
+WIFI_FEATURE_LINK_LAYER_STATS unconditionally but answers -EINVAL to both
+LL_STATS_SET and LL_STATS_GET, and has no logger feature set command.
+The framework therefore logged, about 20 times per minute each:
+  WifiHAL: wifi_get_link_stats: requestResponse Error:-5
+  WifiStaIfaceAidlImpl: getLinkLayerStats failed ... (code 7)
+  WifiHAL: wifi_get_logger_supported_feature_set: Error -3 happened.
+
+- WifiStaIface::getFeatureSetInternal: probe enableLinkLayerStats once per
+  interface; when the driver refuses, do not report LINK_LAYER_STATS, so
+  ClientModeImpl falls back to its packet counters without asking the HAL.
+- WifiChip::getFeatureSetInternal: remember a NOT_SUPPORTED answer to the
+  logger feature set query (the value is not used) instead of repeating
+  it on every HalDeviceManager poll.
+
+Own design, no upstream reference found. The matching driver-side fix
+(advertise the feature only when the firmware supports it, as newer prima
+does) needs a new boot.img and is kept on a kernel side branch.
+Not compiled yet, not tested on the device.
+
+Change-Id: Id897476775f9a09cd3f4bbb8f00a32aca8c3d935
+---
+ wifi/aidl/default/wifi_chip.cpp      | 17 +++++++++++++----
+ wifi/aidl/default/wifi_chip.h        |  3 +++
+ wifi/aidl/default/wifi_sta_iface.cpp | 19 +++++++++++++++++++
+ wifi/aidl/default/wifi_sta_iface.h   |  4 ++++
+ 4 files changed, 39 insertions(+), 4 deletions(-)
+
+diff --git a/wifi/aidl/default/wifi_chip.cpp b/wifi/aidl/default/wifi_chip.cpp
+index 4ae9bba570..22624d36c2 100644
+--- a/wifi/aidl/default/wifi_chip.cpp
++++ b/wifi/aidl/default/wifi_chip.cpp
+@@ -688,11 +688,20 @@ std::pair<int32_t, ndk::ScopedAStatus> WifiChip::getFeatureSetInternal() {
+     if (legacy_status != legacy_hal::WIFI_SUCCESS) {
+         return {0, createWifiStatusFromLegacyError(legacy_status)};
+     }
+-    std::tie(legacy_status, legacy_logger_feature_set) =
+-            legacy_hal_.lock()->getLoggerSupportedFeatureSet(ifname);
+-    if (legacy_status != legacy_hal::WIFI_SUCCESS) {
+-        // some devices don't support querying logger feature set
++    if (logger_feature_set_unsupported_) {
+         legacy_logger_feature_set = 0;
++    } else {
++        std::tie(legacy_status, legacy_logger_feature_set) =
++                legacy_hal_.lock()->getLoggerSupportedFeatureSet(ifname);
++        if (legacy_status != legacy_hal::WIFI_SUCCESS) {
++            // some devices don't support querying logger feature set
++            legacy_logger_feature_set = 0;
++            if (legacy_status == legacy_hal::WIFI_ERROR_NOT_SUPPORTED) {
++                // The answer cannot change while the driver is loaded and the
++                // framework asks every few seconds; ask only once.
++                logger_feature_set_unsupported_ = true;
++            }
++        }
+     }
+     uint32_t aidl_feature_set;
+     if (!aidl_struct_util::convertLegacyChipFeaturesToAidl(legacy_feature_set, &aidl_feature_set)) {
+diff --git a/wifi/aidl/default/wifi_chip.h b/wifi/aidl/default/wifi_chip.h
+index 24dd00d2fd..4d01285d7b 100644
+--- a/wifi/aidl/default/wifi_chip.h
++++ b/wifi/aidl/default/wifi_chip.h
+@@ -301,6 +301,9 @@ class WifiChip : public BnWifiChip {
+     bool using_dynamic_iface_combination_;
+     aidl_callback_util::AidlCallbackHandler<IWifiChipEventCallback> event_cb_handler_;
+     std::weak_ptr<WifiChip> weak_ptr_this_;
++    // Set once the driver has answered NOT_SUPPORTED to the logger feature set
++    // query, so that it is not repeated on every getFeatureSet call.
++    bool logger_feature_set_unsupported_ = false;
+ 
+     const std::function<void(const std::string&)> subsystemCallbackHandler_;
+     std::map<std::string, std::vector<std::string>> br_ifaces_ap_instances_;
+diff --git a/wifi/aidl/default/wifi_sta_iface.cpp b/wifi/aidl/default/wifi_sta_iface.cpp
+index 5f7d7ab1da..8e1b069739 100644
+--- a/wifi/aidl/default/wifi_sta_iface.cpp
++++ b/wifi/aidl/default/wifi_sta_iface.cpp
+@@ -425,6 +425,25 @@ std::pair<int32_t, ndk::ScopedAStatus> WifiStaIface::getFeatureSetInternal() {
+     if (legacy_status != legacy_hal::WIFI_SUCCESS) {
+         return {0, createWifiStatusFromLegacyError(legacy_status)};
+     }
++    // Some legacy drivers (prima/pronto WCN36xx) advertise link layer stats
++    // unconditionally but reject both the SET and the GET request when the
++    // firmware cannot provide them. The framework then polls getLinkLayerStats
++    // every few seconds and gets an error each time. Probe once per interface
++    // and stop advertising the feature when the driver refuses it.
++    if ((legacy_feature_set & WIFI_FEATURE_LINK_LAYER_STATS) && !link_layer_stats_probed_) {
++        link_layer_stats_probed_ = true;
++        legacy_hal::wifi_error probe_status =
++                legacy_hal_.lock()->enableLinkLayerStats(ifname_, false);
++        if (probe_status != legacy_hal::WIFI_SUCCESS) {
++            link_layer_stats_unsupported_ = true;
++            LOG(WARNING) << "Driver advertises link layer stats on " << ifname_
++                         << " but refuses to enable them (" << legacyErrorToString(probe_status)
++                         << "); not reporting the feature";
++        }
++    }
++    if (link_layer_stats_unsupported_) {
++        legacy_feature_set &= ~static_cast<uint64_t>(WIFI_FEATURE_LINK_LAYER_STATS);
++    }
+     uint32_t aidl_feature_set;
+     if (!aidl_struct_util::convertLegacyStaIfaceFeaturesToAidl(legacy_feature_set,
+                                                                &aidl_feature_set)) {
+diff --git a/wifi/aidl/default/wifi_sta_iface.h b/wifi/aidl/default/wifi_sta_iface.h
+index 5713928448..9491a49c37 100644
+--- a/wifi/aidl/default/wifi_sta_iface.h
++++ b/wifi/aidl/default/wifi_sta_iface.h
+@@ -157,6 +157,10 @@ class WifiStaIface : public BnWifiStaIface {
+     std::weak_ptr<iface_util::WifiIfaceUtil> iface_util_;
+     std::weak_ptr<WifiStaIface> weak_ptr_this_;
+     bool is_valid_;
++    // Set once the driver has refused to enable link layer stats although it
++    // advertises the feature (prima/pronto on old firmware).
++    bool link_layer_stats_probed_ = false;
++    bool link_layer_stats_unsupported_ = false;
+     aidl_callback_util::AidlCallbackHandler<IWifiStaIfaceEventCallback> event_cb_handler_;
+     bool is_twt_registered_;
+ 

@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Thu, 10 Dec 2026 19:24:54 +0000
+Subject: [PATCH] Allow failing to load bpf programs, for BPF-less devices
+
+Ported from LineageOS-UL c022d6947da1ba8dec604ade74fc2bcf01d07887 for
+Android 17 (rewritten).
+
+The original change ignored the result of every cgroup attach in the
+Android 13/14 BpfHandler::initPrograms(). On Android 17 BpfHandler::init()
+additionally refuses kernels older than 4.9, requires the cgroup v2 root,
+runs getsockopt/map lock/loopback self tests and creates a test map, and
+libnetd_updatable_init() abort()s when init() fails (netd1shot then
+reboots the device through reboot_on_failure).
+
+Rather than ignoring all those errors for everybody, return success from
+BpfHandler::init() before doing any of it when isBpfLessKernel() reports
+that the kernel has no bpf(2) system call. The maps stay invalid, which
+tagSocket()/untagSocket() already handle by returning an error.
+The abort() in libnetd_updatable_init() is kept for all other kernels.
+
+This also replaces, for Android 17:
+ - d0ed2f82c446ac8c8cfa011370047622be57f02a "NetdUpdatable: Disable bpf
+   initialization when eBPF is not available" (used the device set
+   property ro.kernel.ebpf.supported, replaced by the runtime probe)
+ - e0cfcd4436f32b554d0efd4f5584fd62dc74d21f Revert "netdupdatable: add
+   back abort() on init() fail" (abort() no longer reached on such a
+   kernel, so it does not have to be removed).
+---
+ bpf/netd/BpfHandler.cpp | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/bpf/netd/BpfHandler.cpp b/bpf/netd/BpfHandler.cpp
+index 9b57548b54..572080563b 100644
+--- a/bpf/netd/BpfHandler.cpp
++++ b/bpf/netd/BpfHandler.cpp
+@@ -305,6 +305,16 @@ static inline void waitForBpf() {
+ }
+ 
+ Result<void> BpfHandler::init(const char* cg2_path) {
++    // On a kernel without the bpf(2) system call there are no programs to attach and no
++    // maps to open (NetBpfLoad did not load anything either). Leave every map invalid:
++    // tagSocket()/untagSocket() then fail with an error instead of touching a map, and
++    // per-socket tagging, traffic accounting and bpf firewalling are simply unavailable.
++    // Kernels that do have bpf() never take this branch and keep failing hard below.
++    if (android::bpf::isBpfLessKernel()) {
++        ALOGE("Kernel has no bpf() system call: not attaching bpf programs, maps unavailable");
++        return {};
++    }
++
+     // This wait is effectively a no-op on U QPR3+ devices (as netd starts
+     // *after* the synchronous 'exec_start bpfloader' which calls NetBpfLoad)
+     // but checking for U QPR3 is hard.

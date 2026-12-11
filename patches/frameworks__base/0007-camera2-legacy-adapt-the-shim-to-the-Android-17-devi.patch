@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: muse <muse@local>
+Date: Fri, 11 Dec 2026 08:51:14 +0000
+Subject: [PATCH] camera2 legacy: adapt the shim to the Android 17
+ device/callback interfaces
+
+- ICameraDeviceCallbacks.onResultReceived now takes a CameraMetadataInfo:
+  the legacy device always sends the metadata inline
+  (CameraMetadataInfo.metadata), there is no result FMQ in the shim.
+- add onClientSharedAccessPriorityChanged to the callback thread.
+- CaptureResultExtras has 13 arguments (hasReadoutTimestamp,
+  readoutTimestamp): pass false/0.
+- ICameraDeviceUser: implement configureStreams (batched configuration,
+  used by CameraDeviceImpl because configure_streams_batch is enabled;
+  mirrors CameraDeviceClient::configureStreams), and add startStreaming
+  (unsupported), updateOutputConfigurations (no-op),
+  getCaptureResultMetadataQueue (empty descriptor) and isPrimaryClient
+  (true).
+
+Native method declarations are unchanged from the Android 14 import.
+Not compiled yet.
+
+Change-Id: Iecb6ee775b112ff4d20e2fe5bcf7c8f9596d0176
+---
+ .../camera2/legacy/CameraDeviceUserShim.java  | 113 +++++++++++++++++-
+ .../camera2/legacy/LegacyCameraDevice.java    |  11 +-
+ 2 files changed, 116 insertions(+), 8 deletions(-)
+
+diff --git a/core/java/android/hardware/camera2/legacy/CameraDeviceUserShim.java b/core/java/android/hardware/camera2/legacy/CameraDeviceUserShim.java
+index 74a8f5755446..aa3ea40b7c3d 100644
+--- a/core/java/android/hardware/camera2/legacy/CameraDeviceUserShim.java
++++ b/core/java/android/hardware/camera2/legacy/CameraDeviceUserShim.java
+@@ -21,6 +21,7 @@ import android.hardware.Camera;
+ import android.hardware.Camera.CameraInfo;
+ import android.hardware.camera2.CameraAccessException;
+ import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CameraMetadataInfo;
+ import android.hardware.camera2.CaptureRequest;
+ import android.hardware.camera2.ICameraDeviceCallbacks;
+ import android.hardware.camera2.ICameraDeviceUser;
+@@ -30,7 +31,10 @@ import android.hardware.camera2.impl.CaptureResultExtras;
+ import android.hardware.camera2.impl.PhysicalCaptureResultInfo;
+ import android.hardware.camera2.params.OutputConfiguration;
+ import android.hardware.camera2.params.SessionConfiguration;
++import android.hardware.camera2.utils.OutputAndInputStreamIds;
++import android.hardware.camera2.utils.SessionConfigurationAndStreamIds;
+ import android.hardware.camera2.utils.SubmitInfo;
++import android.hardware.common.fmq.MQDescriptor;
+ import android.os.ConditionVariable;
+ import android.os.IBinder;
+ import android.os.Looper;
+@@ -211,6 +215,7 @@ public class CameraDeviceUserShim implements ICameraDeviceUser {
+         private static final int PREPARED = 4;
+         private static final int REPEATING_REQUEST_ERROR = 5;
+         private static final int REQUEST_QUEUE_EMPTY = 6;
++        private static final int CLIENT_SHARED_ACCESS_PRIORITY_CHANGED = 7;
+ 
+         private final HandlerThread mHandlerThread;
+         private Handler mHandler;
+@@ -252,10 +257,12 @@ public class CameraDeviceUserShim implements ICameraDeviceUser {
+         }
+ 
+         @Override
+-        public void onResultReceived(final CameraMetadataNative result,
++        public void onResultReceived(final CameraMetadataInfo resultInfo,
+                 final CaptureResultExtras resultExtras,
+                 PhysicalCaptureResultInfo physicalResults[]) {
+-            Object[] resultArray = new Object[] { result, resultExtras };
++            // The legacy device always passes the metadata inline (CameraMetadataInfo.metadata);
++            // there is no result metadata FMQ in the shim.
++            Object[] resultArray = new Object[] { resultInfo, resultExtras };
+             Message msg = getHandler().obtainMessage(RESULT_RECEIVED,
+                     /*obj*/ resultArray);
+             getHandler().sendMessage(msg);
+@@ -283,6 +290,13 @@ public class CameraDeviceUserShim implements ICameraDeviceUser {
+             getHandler().sendMessage(msg);
+         }
+ 
++        @Override
++        public void onClientSharedAccessPriorityChanged(boolean primaryClient) {
++            Message msg = getHandler().obtainMessage(CLIENT_SHARED_ACCESS_PRIORITY_CHANGED,
++                    /* arg1 */ primaryClient ? 1 : 0, /* arg2 */ 0);
++            getHandler().sendMessage(msg);
++        }
++
+         @Override
+         public IBinder asBinder() {
+             // This is solely intended to be used for in-process binding.
+@@ -323,9 +337,9 @@ public class CameraDeviceUserShim implements ICameraDeviceUser {
+                         }
+                         case RESULT_RECEIVED: {
+                             Object[] resultArray = (Object[]) msg.obj;
+-                            CameraMetadataNative result = (CameraMetadataNative) resultArray[0];
++                            CameraMetadataInfo resultInfo = (CameraMetadataInfo) resultArray[0];
+                             CaptureResultExtras resultExtras = (CaptureResultExtras) resultArray[1];
+-                            mCallbacks.onResultReceived(result, resultExtras,
++                            mCallbacks.onResultReceived(resultInfo, resultExtras,
+                                     new PhysicalCaptureResultInfo[0]);
+                             break;
+                         }
+@@ -345,6 +359,10 @@ public class CameraDeviceUserShim implements ICameraDeviceUser {
+                             mCallbacks.onRequestQueueEmpty();
+                             break;
+                         }
++                        case CLIENT_SHARED_ACCESS_PRIORITY_CHANGED: {
++                            mCallbacks.onClientSharedAccessPriorityChanged(msg.arg1 != 0);
++                            break;
++                        }
+                         default:
+                             throw new IllegalArgumentException(
+                                 "Unknown callback message " + msg.what);
+@@ -462,6 +480,14 @@ public class CameraDeviceUserShim implements ICameraDeviceUser {
+         return mLegacyDevice.submitRequestList(request, streaming);
+     }
+ 
++    @Override
++    public SubmitInfo startStreaming(int[] streamIdxArray, int[] surfaceIdxArray) {
++        // Only used for shared camera sessions, which a legacy device cannot be opened in.
++        String err = "Shared session streaming is not supported on legacy devices";
++        Log.e(TAG, err);
++        throw new ServiceSpecificException(ICameraService.ERROR_INVALID_OPERATION, err);
++    }
++
+     @Override
+     public long cancelRequest(int requestId) {
+         if (DEBUG) {
+@@ -580,6 +606,65 @@ public class CameraDeviceUserShim implements ICameraDeviceUser {
+         return new int[0]; // Offline mode is not supported
+     }
+ 
++    /**
++     * Batched stream configuration (Android 17, used by CameraDeviceImpl when the
++     * configure_streams_batch flag is on): beginConfigure, delete streams, create streams and
++     * endConfigure in one call. Mirrors CameraDeviceClient::configureStreams.
++     */
++    @Override
++    public OutputAndInputStreamIds configureStreams(
++            SessionConfigurationAndStreamIds sessionConfigurationAndStreamIds) {
++        if (DEBUG) {
++            Log.d(TAG, "configureStreams called.");
++        }
++        SessionConfiguration delta = sessionConfigurationAndStreamIds.sessionConfigurationDelta;
++        if (delta == null) {
++            String err = "Cannot configure streams, no session configuration given.";
++            Log.e(TAG, err);
++            throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT, err);
++        }
++        if (delta.getInputConfiguration() != null) {
++            String err = "Creating input stream is not supported on legacy devices";
++            Log.e(TAG, err);
++            throw new ServiceSpecificException(ICameraService.ERROR_INVALID_OPERATION, err);
++        }
++
++        beginConfigure();
++        int[] newStreamIds;
++        try {
++            // The legacy device has no input streams, so deletedInputStreamId is ignored.
++            int[] deletedStreamIds = sessionConfigurationAndStreamIds.deletedStreamIds;
++            if (deletedStreamIds != null) {
++                for (int streamId : deletedStreamIds) {
++                    deleteStream(streamId);
++                }
++            }
++            List<OutputConfiguration> outputConfigs = delta.getOutputConfigurations();
++            newStreamIds = new int[outputConfigs.size()];
++            int i = 0;
++            for (OutputConfiguration outputConfig : outputConfigs) {
++                newStreamIds[i++] = createStream(outputConfig);
++            }
++        } catch (RuntimeException e) {
++            // Leave the configuring state, like every failing step of endConfigure does.
++            synchronized (mConfigureLock) {
++                mConfiguring = false;
++            }
++            throw e;
++        }
++
++        CaptureRequest sessionParams = delta.getSessionParameters();
++        int[] offlineStreamIds = endConfigure(delta.getSessionType(),
++                (sessionParams != null) ? sessionParams.getNativeCopy() : null,
++                sessionConfigurationAndStreamIds.createSessionTime);
++
++        OutputAndInputStreamIds ids = new OutputAndInputStreamIds();
++        ids.outputStreamIds = newStreamIds;
++        ids.inputStreamId = -1; // no input stream
++        ids.offlineStreamIds = offlineStreamIds;
++        return ids;
++    }
++
+     @Override
+     public void deleteStream(int streamId) {
+         if (DEBUG) {
+@@ -695,6 +780,26 @@ public class CameraDeviceUserShim implements ICameraDeviceUser {
+         // TODO: b/63912484 implement updateOutputConfiguration.
+     }
+ 
++    @Override
++    public void updateOutputConfigurations(int[] streamIds, OutputConfiguration[] configs) {
++        // Not implemented on legacy devices, same as updateOutputConfiguration.
++    }
++
++    @Override
++    public MQDescriptor<Byte, Byte> getCaptureResultMetadataQueue() {
++        // The shim has no result metadata FMQ: results are always delivered inline through
++        // CameraMetadataInfo.metadata. CameraDeviceImpl does not ask for the queue of an
++        // in-process device (see CameraDeviceImpl#setRemoteDevice); this empty descriptor is
++        // only a non-null answer for any other caller.
++        return new MQDescriptor<Byte, Byte>();
++    }
++
++    @Override
++    public boolean isPrimaryClient() {
++        // Legacy devices cannot be shared, the only client is the primary one.
++        return true;
++    }
++
+     @Override
+     public void waitUntilIdle() throws RemoteException {
+         if (DEBUG) {
+diff --git a/core/java/android/hardware/camera2/legacy/LegacyCameraDevice.java b/core/java/android/hardware/camera2/legacy/LegacyCameraDevice.java
+index 081c97ff83e8..bec2bc9cbb19 100644
+--- a/core/java/android/hardware/camera2/legacy/LegacyCameraDevice.java
++++ b/core/java/android/hardware/camera2/legacy/LegacyCameraDevice.java
+@@ -20,6 +20,7 @@ import android.graphics.ImageFormat;
+ import android.graphics.SurfaceTexture;
+ import android.hardware.Camera;
+ import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CameraMetadataInfo;
+ import android.hardware.camera2.CaptureRequest;
+ import android.hardware.camera2.impl.CameraDeviceImpl;
+ import android.hardware.camera2.impl.CaptureResultExtras;
+@@ -110,11 +111,13 @@ public class LegacyCameraDevice implements AutoCloseable {
+         if (holder == null) {
+             return new CaptureResultExtras(ILLEGAL_VALUE, ILLEGAL_VALUE, ILLEGAL_VALUE,
+                     ILLEGAL_VALUE, ILLEGAL_VALUE, ILLEGAL_VALUE, ILLEGAL_VALUE, null,
+-                    ILLEGAL_VALUE, ILLEGAL_VALUE, ILLEGAL_VALUE);
++                    ILLEGAL_VALUE, ILLEGAL_VALUE, ILLEGAL_VALUE,
++                    /*hasReadoutTimestamp*/false, /*readoutTimestamp*/0);
+         }
+         return new CaptureResultExtras(holder.getRequestId(), holder.getSubsequeceId(),
+                 /*afTriggerId*/0, /*precaptureTriggerId*/0, holder.getFrameNumber(),
+-                /*partialResultCount*/1, errorStreamId, null, holder.getFrameNumber(), -1, -1);
++                /*partialResultCount*/1, errorStreamId, null, holder.getFrameNumber(), -1, -1,
++                /*hasReadoutTimestamp*/false, /*readoutTimestamp*/0);
+     }
+ 
+     /**
+@@ -255,8 +258,8 @@ public class LegacyCameraDevice implements AutoCloseable {
+                                 holder.getRequestId());
+                     }
+                     try {
+-                        mDeviceCallbacks.onResultReceived(result, extras,
+-                                new PhysicalCaptureResultInfo[0]);
++                        mDeviceCallbacks.onResultReceived(CameraMetadataInfo.metadata(result),
++                                extras, new PhysicalCaptureResultInfo[0]);
+                     } catch (RemoteException e) {
+                         throw new IllegalStateException(
+                                 "Received remote exception during onCameraError callback: ", e);

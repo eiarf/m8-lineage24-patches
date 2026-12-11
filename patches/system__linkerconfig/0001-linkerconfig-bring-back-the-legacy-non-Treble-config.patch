@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Muse (for eiarf)" <eiarf@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 05:10:53 +0000
+Subject: [PATCH] linkerconfig: bring back the legacy (non-Treble)
+ configuration
+
+Restores contents/configuration/legacy.cc and legacy.h from AOSP android14-release.
+Android 17 hardcodes ro.treble.enabled=true, so a device opts in with
+ro.linkerconfig.legacy=true. The default namespace is then flat (not isolated,
+searches /system, /system_ext, /product, /vendor, /odm) as on Android <= 14.
+
+Change-Id: Iaf813fe8bcd596e90cd3242c49410e57ef5f29bd
+---
+ contents/configuration/legacy.cc           | 54 ++++++++++++++++++++++
+ contents/include/linkerconfig/legacy.h     | 27 +++++++++++
+ contents/namespace/systemdefault.cc        | 13 ++++--
+ main.cc                                    |  5 ++
+ modules/environment.cc                     |  7 +++
+ modules/include/linkerconfig/environment.h |  1 +
+ 6 files changed, 104 insertions(+), 3 deletions(-)
+ create mode 100644 contents/configuration/legacy.cc
+ create mode 100644 contents/include/linkerconfig/legacy.h
+
+diff --git a/contents/configuration/legacy.cc b/contents/configuration/legacy.cc
+new file mode 100644
+index 0000000..b857a3d
+--- /dev/null
++++ b/contents/configuration/legacy.cc
+@@ -0,0 +1,54 @@
++/*
++ * Copyright (C) 2019 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "linkerconfig/legacy.h"
++#include "linkerconfig/sectionbuilder.h"
++
++using android::linkerconfig::contents::LinkerConfigType;
++using android::linkerconfig::modules::DirToSection;
++using android::linkerconfig::modules::Section;
++
++namespace android {
++namespace linkerconfig {
++namespace contents {
++android::linkerconfig::modules::Configuration CreateLegacyConfiguration(
++    Context& ctx) {
++  std::vector<Section> sections;
++  ctx.SetCurrentLinkerConfigType(LinkerConfigType::Legacy);
++
++  sections.emplace_back(BuildLegacySection(ctx));
++  sections.emplace_back(BuildPostInstallSection(ctx));
++
++  const std::vector<DirToSection> kDirToSection = {
++      // All binaries gets the same configuration 'legacy'
++      {"/system", "legacy"},
++      {Var("SYSTEM_EXT"), "legacy"},
++      {Var("PRODUCT"), "legacy"},
++      {"/vendor", "legacy"},
++      {"/odm", "legacy"},
++      {"/sbin", "legacy"},
++      // Except for /postinstall, where only /system and /product are searched
++      {"/postinstall", "postinstall"},
++      // Fallback entry to provide APEX namespace lookups for binaries anywhere
++      // else. This must be last.
++      {"/data", "legacy"},
++  };
++  return android::linkerconfig::modules::Configuration(std::move(sections),
++                                                       kDirToSection);
++}
++}  // namespace contents
++}  // namespace linkerconfig
++}  // namespace android
+\ No newline at end of file
+diff --git a/contents/include/linkerconfig/legacy.h b/contents/include/linkerconfig/legacy.h
+new file mode 100644
+index 0000000..e142374
+--- /dev/null
++++ b/contents/include/linkerconfig/legacy.h
+@@ -0,0 +1,27 @@
++/*
++ * Copyright (C) 2019 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++#pragma once
++
++#include "linkerconfig/configuration.h"
++#include "linkerconfig/context.h"
++
++namespace android {
++namespace linkerconfig {
++namespace contents {
++modules::Configuration CreateLegacyConfiguration(Context& ctx);
++}  // namespace contents
++}  // namespace linkerconfig
++}  // namespace android
+\ No newline at end of file
+diff --git a/contents/namespace/systemdefault.cc b/contents/namespace/systemdefault.cc
+index 842fd83..837a1e7 100644
+--- a/contents/namespace/systemdefault.cc
++++ b/contents/namespace/systemdefault.cc
+@@ -86,14 +86,21 @@ Namespace BuildSystemDefaultNamespace([[maybe_unused]] const Context& ctx) {
+ 
+   // Visible to allow links to be created at runtime, e.g. through
+   // android_link_namespaces in libnativeloader.
++  bool is_legacy = ctx.IsLegacyConfig();
+   Namespace ns("default",
+-               /*is_isolated=*/true,
++               /*is_isolated=*/!is_legacy,
+                /*is_visible=*/true);
+ 
+   ns.AddSearchPath("/system/${LIB}");
+   ns.AddSearchPath(system_ext + "/${LIB}");
+-
+-  SetupSystemPermittedPaths(&ns);
++  if (is_legacy) {
++    // Legacy (non-Treble) layout: one flat namespace for every partition.
++    ns.AddSearchPath(product + "/${LIB}");
++    ns.AddSearchPath("/vendor/${LIB}");
++    ns.AddSearchPath("/odm/${LIB}");
++  } else {
++    SetupSystemPermittedPaths(&ns);
++  }
+ 
+   ns.AddRequires(ctx.GetSystemRequireLibs());
+   ns.AddProvides(ctx.GetSystemProvideLibs());
+diff --git a/main.cc b/main.cc
+index 8f7661d..e67ab12 100644
+--- a/main.cc
++++ b/main.cc
+@@ -36,6 +36,7 @@
+ #include "linkerconfig/configparser.h"
+ #include "linkerconfig/context.h"
+ #include "linkerconfig/environment.h"
++#include "linkerconfig/legacy.h"
+ #include "linkerconfig/log.h"
+ #include "linkerconfig/namespacebuilder.h"
+ #include "linkerconfig/recovery.h"
+@@ -279,6 +280,10 @@ Configuration GetConfiguration(Context& ctx) {
+     return android::linkerconfig::contents::CreateRecoveryConfiguration(ctx);
+   }
+ 
++  if (android::linkerconfig::modules::IsLegacyDevice()) {
++    return android::linkerconfig::contents::CreateLegacyConfiguration(ctx);
++  }
++
+   // Use base configuration in default
+   return android::linkerconfig::contents::CreateBaseConfiguration(ctx);
+ }
+diff --git a/modules/environment.cc b/modules/environment.cc
+index 559a5ec..54778ec 100644
+--- a/modules/environment.cc
++++ b/modules/environment.cc
+@@ -24,6 +24,13 @@ namespace android {
+ namespace linkerconfig {
+ namespace modules {
+ 
++// Legacy (non-Treble) devices keep vendor blobs in /system/vendor and expect
++// one flat linker namespace, as up to Android 14 (ro.treble.enabled=false).
++// Android 17 hardcodes ro.treble.enabled=true, so the device opts in.
++bool IsLegacyDevice() {
++  return Variables::GetValue("ro.linkerconfig.legacy").value_or("") == "true";
++}
++
+ bool IsVndkLiteDevice() {
+   return Variables::GetValue("ro.vndk.lite").value_or("") == "true";
+ }
+diff --git a/modules/include/linkerconfig/environment.h b/modules/include/linkerconfig/environment.h
+index c5af872..1c635cf 100644
+--- a/modules/include/linkerconfig/environment.h
++++ b/modules/include/linkerconfig/environment.h
+@@ -19,6 +19,7 @@
+ namespace android {
+ namespace linkerconfig {
+ namespace modules {
++bool IsLegacyDevice();
+ bool IsVndkLiteDevice();
+ bool IsVndkInSystemNamespace();
+ std::string GetVendorVndkVersion();

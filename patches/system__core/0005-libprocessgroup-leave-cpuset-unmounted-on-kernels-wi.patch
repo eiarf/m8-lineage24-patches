@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Muse (for eiarf)" <eiarf@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 13:12:27 +0000
+Subject: [PATCH] libprocessgroup: leave cpuset unmounted on kernels without
+ cpuset_v2_mode
+
+Measured on the HTC One M8 (kernel 3.4.113, build r10, 2026-12-11 20:09 WIB):
+every cpuset Android creates had shrunk to CPU 0
+  /dev/cpuset/{foreground,background,top-app,system-background,
+               restricted,foreground_window}/cpus = 0
+while /sys/devices/system/cpu/online and the root cpuset said 0-3, and
+system_server, surfaceflinger, systemui, mediaserver, audioserver and logd
+all had Cpus_allowed_list: 0. The whole of Android ran on one core
+(load average 7-10).
+
+Cause: mpdecision takes cores offline; on each hotplug event
+kernel/cpuset.c scan_for_empty_cpusets() ANDs every child cpuset with
+cpu_active_mask and nothing ever adds the core back when it returns.
+Restoring the mask is exactly what cpuset_v2_mode (kernel 4.14+) is for,
+as the comment above the mount already says. The fallback added in
+052716a37 mounted cpuset without that option, which is what exposed this.
+
+Without the option, do not mount cpuset at all: the controller is then
+handled like any other absent controller (as blkio already is on this
+kernel) and tasks keep the full CPU mask. This also removes the
+"AddTidToCgroup failed to write ...; Permission denied" errors from
+system_server (125 in 16 minutes): 3.4 has no cpuset allow_attach hook,
+so non-root attaches were refused anyway.
+
+The alternative is a kernel fix (keep the requested mask and restore it
+on hotplug, plus an allow_attach hook), which needs a new boot.img.
+
+Own design. Not compiled yet, NOT boot-tested: this changes early init,
+check the first boot of a build that contains it. Revert this commit to
+get the previous behaviour.
+
+Change-Id: Ia0a41043437b276e4d3df10c8399600bd9d289de
+---
+ libprocessgroup/setup/cgroup_map_write.cpp | 11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/libprocessgroup/setup/cgroup_map_write.cpp b/libprocessgroup/setup/cgroup_map_write.cpp
+index ff3ead8a5..6cccd6614 100644
+--- a/libprocessgroup/setup/cgroup_map_write.cpp
++++ b/libprocessgroup/setup/cgroup_map_write.cpp
+@@ -252,11 +252,12 @@ static bool MountV1CgroupController(const CgroupDescriptor& descriptor) {
+               options.c_str())) {
+         const int saved_errno = errno;
+         // cpuset_v2_mode was added in kernel 4.14. Older kernels reject the whole mount because
+-        // of the unknown option, so retry with the options such kernels understand.
+-        if (!strcmp(controller->name(), "cpuset") &&
+-            mount("none", controller->path(), "cgroup", MS_NODEV | MS_NOEXEC | MS_NOSUID,
+-                  "cpuset,noprefix") == 0) {
+-            LOG(INFO) << "Mounted cpuset controller without cpuset_v2_mode";
++        // of the unknown option (3.4 answers ENOENT, it takes it for a controller name). Do not fall back to mounting cpuset without it: such kernels
++        // remove a CPU from every child cpuset when it goes offline and never put it back, so
++        // with CPU hotplug all of Android ends up confined to CPU 0. Leave the controller
++        // unmounted instead; it is then treated like any other controller the kernel lacks.
++        if (!strcmp(controller->name(), "cpuset")) {
++            LOG(WARNING) << "Kernel has no cpuset_v2_mode, leaving the cpuset controller unmounted";
+             return true;
+         }
+         if (!KernelHasCgroupController(controller->name())) {

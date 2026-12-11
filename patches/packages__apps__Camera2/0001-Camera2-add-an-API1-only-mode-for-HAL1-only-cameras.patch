@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: muse <muse@local>
+Date: Fri, 11 Dec 2026 08:46:22 +0000
+Subject: [PATCH] Camera2: add an API1-only mode for HAL1-only cameras
+
+On devices whose cameras are HAL1-only the camera2 API cannot describe
+or open them (CameraManager.getCameraCharacteristics() fails), but the
+app always picked Camera2OneCameraManagerImpl / CaptureModule and asked
+the portability layer for API 2.
+
+Add the switch persist.camera.app.force_api1 (default: forced, read
+once per process through reflection like the portability layer does).
+While forced:
+- OneCameraModule hands out LegacyOneCameraManagerImpl and
+  LegacyOneCameraOpenerImpl, never the camera2 implementations.
+- CaptureModule/CaptureIntentModule are disabled through
+  GservicesHelper.isCaptureModuleDisabled(), which
+  OneCameraFeatureConfigCreator now honours, so PhotoModule is used.
+- GservicesHelper.useCamera2ApiThroughPortabilityLayer() is false and
+  CameraActivity requests API_1 instead of AUTO for the second
+  CameraAgent, so no AndroidCamera2AgentImpl is created.
+- CameraActivity reads the API1 characteristics of both cameras and
+  stores a picture size before any module opens a camera, because
+  LegacyOneCameraManagerImpl opens the device to read them and
+  PhotoModule would otherwise trigger that while holding the camera.
+
+Also add the module Camera2Api1Test (override_android_app of Camera2):
+Aperture declares overrides: ["Camera2"], so the plain module name can
+not be installed next to it.
+
+Not compiled and not tested on a device yet.
+
+Change-Id: I2c735cad42784edae57a8f308a37e3f9cc10c8d0
+---
+ Android.bp                                    |  9 +++
+ src/com/android/camera/CameraActivity.java    | 46 ++++++++++++-
+ .../android/camera/one/OneCameraModule.java   | 12 ++--
+ .../config/OneCameraFeatureConfigCreator.java |  2 +-
+ src/com/android/camera/util/ForceApi1.java    | 69 +++++++++++++++++++
+ .../android/camera/util/GservicesHelper.java  |  5 +-
+ 6 files changed, 134 insertions(+), 9 deletions(-)
+ create mode 100644 src/com/android/camera/util/ForceApi1.java
+
+diff --git a/Android.bp b/Android.bp
+index 8487fd4e7..92bba5aa3 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -60,3 +60,12 @@ android_app {
+         "libjni_jpegutil",
+     ],
+ }
++
++// Same app under another module name. Aperture declares
++// overrides: ["Camera2"], which drops "Camera2" from PRODUCT_PACKAGES;
++// this name lets the two camera apps be installed side by side
++// (API1 test app for HAL1-only cameras, see ForceApi1).
++override_android_app {
++    name: "Camera2Api1Test",
++    base: "Camera2",
++}
+diff --git a/src/com/android/camera/CameraActivity.java b/src/com/android/camera/CameraActivity.java
+index 5ccc9b2f8..cbdc6975f 100644
+--- a/src/com/android/camera/CameraActivity.java
++++ b/src/com/android/camera/CameraActivity.java
+@@ -109,6 +109,8 @@ import com.android.camera.filmstrip.FilmstripContentPanel;
+ import com.android.camera.filmstrip.FilmstripController;
+ import com.android.camera.module.ModuleController;
+ import com.android.camera.module.ModulesInfo;
++import com.android.camera.one.OneCamera;
++import com.android.camera.one.OneCameraAccessException;
+ import com.android.camera.one.OneCameraException;
+ import com.android.camera.one.OneCameraManager;
+ import com.android.camera.one.OneCameraModule;
+@@ -139,6 +141,7 @@ import com.android.camera.ui.PreviewStatusListener;
+ import com.android.camera.util.ApiHelper;
+ import com.android.camera.util.Callback;
+ import com.android.camera.util.CameraUtil;
++import com.android.camera.util.ForceApi1;
+ import com.android.camera.util.GalleryHelper;
+ import com.android.camera.util.GcamHelper;
+ import com.android.camera.util.GoogleHelpHelper;
+@@ -1303,6 +1306,42 @@ public class CameraActivity extends QuickActivity
+         return mCameraController;
+     }
+ 
++    /**
++     * @return The portability API used for the "new API" camera agent. In
++     *         API1-only mode this is API_1, so that no camera2 agent is
++     *         created and {@link CameraController} sees a single agent.
++     */
++    private static CameraAgentFactory.CameraApi getNewCameraApi() {
++        return ForceApi1.isForced() ? CameraAgentFactory.CameraApi.API_1
++                : CameraAgentFactory.CameraApi.AUTO;
++    }
++
++    /**
++     * API1-only mode: the legacy hardware manager opens the camera device to
++     * read its characteristics, which must not happen while a module holds
++     * the camera (PhotoModule asks for the picture size right after opening
++     * it). Read and cache them here, before any module opens the camera, and
++     * make sure a picture size is stored for each camera.
++     */
++    private void primeLegacyCameraCharacteristics() {
++        if (mOneCameraManager == null) {
++            return;
++        }
++        OneCamera.Facing[] facings = { OneCamera.Facing.BACK, OneCamera.Facing.FRONT };
++        for (OneCamera.Facing facing : facings) {
++            try {
++                CameraId cameraId = mOneCameraManager.findFirstCameraFacing(facing);
++                if (cameraId == null) {
++                    continue;
++                }
++                mOneCameraManager.getOneCameraCharacteristics(cameraId);
++                mResolutionSetting.getPictureSize(cameraId, facing);
++            } catch (OneCameraAccessException | RuntimeException e) {
++                Log.e(TAG, "Reading API1 characteristics failed for " + facing, e);
++            }
++        }
++    }
++
+     @Override
+     public OneCameraOpener getCameraOpener() {
+         return mOneCameraOpener;
+@@ -1451,7 +1490,7 @@ public class CameraActivity extends QuickActivity
+                     CameraAgentFactory.getAndroidCameraAgent(mAppContext,
+                             CameraAgentFactory.CameraApi.API_1),
+                     CameraAgentFactory.getAndroidCameraAgent(mAppContext,
+-                            CameraAgentFactory.CameraApi.AUTO),
++                            getNewCameraApi()),
+                     mActiveCameraDeviceTracker);
+             mCameraController.setCameraExceptionHandler(
+                     new CameraExceptionHandler(mCameraExceptionCallback, mMainHandler));
+@@ -1485,6 +1524,9 @@ public class CameraActivity extends QuickActivity
+ 
+         mResolutionSetting = new ResolutionSetting(mSettingsManager, mOneCameraManager,
+                 getContentResolver());
++        if (ForceApi1.isForced()) {
++            primeLegacyCameraCharacteristics();
++        }
+ 
+         getWindow().requestFeature(Window.FEATURE_ACTION_BAR);
+         // We suppress this flag via theme when drawing the system preview
+@@ -2205,7 +2247,7 @@ public class CameraActivity extends QuickActivity
+             mFirstRunDialog.dismiss();
+         }
+         CameraAgentFactory.recycle(CameraAgentFactory.CameraApi.API_1);
+-        CameraAgentFactory.recycle(CameraAgentFactory.CameraApi.AUTO);
++        CameraAgentFactory.recycle(getNewCameraApi());
+     }
+ 
+     @Override
+diff --git a/src/com/android/camera/one/OneCameraModule.java b/src/com/android/camera/one/OneCameraModule.java
+index dfab9fe81..5ab52877d 100644
+--- a/src/com/android/camera/one/OneCameraModule.java
++++ b/src/com/android/camera/one/OneCameraModule.java
+@@ -25,6 +25,7 @@ import com.android.camera.one.v1.LegacyOneCameraManagerImpl;
+ import com.android.camera.one.v1.LegacyOneCameraOpenerImpl;
+ import com.android.camera.one.v2.Camera2OneCameraManagerImpl;
+ import com.android.camera.one.v2.Camera2OneCameraOpenerImpl;
++import com.android.camera.util.ForceApi1;
+ import com.google.common.base.Optional;
+ 
+ /**
+@@ -45,8 +46,10 @@ public final class OneCameraModule {
+             Context context,
+             ActiveCameraDeviceTracker activeCameraDeviceTracker,
+             DisplayMetrics displayMetrics) throws OneCameraException {
+-        Optional<OneCameraOpener> manager = Camera2OneCameraOpenerImpl.create(
+-              featureConfig, context, activeCameraDeviceTracker, displayMetrics);
++        Optional<OneCameraOpener> manager = ForceApi1.isForced()
++              ? Optional.<OneCameraOpener>absent()
++              : Camera2OneCameraOpenerImpl.create(
++                    featureConfig, context, activeCameraDeviceTracker, displayMetrics);
+         if (!manager.isPresent()) {
+             manager = LegacyOneCameraOpenerImpl.create();
+         }
+@@ -64,8 +67,9 @@ public final class OneCameraModule {
+      *             hardware manager.
+      */
+     public static OneCameraManager provideOneCameraManager() throws OneCameraException {
+-        Optional<Camera2OneCameraManagerImpl> camera2HwManager = Camera2OneCameraManagerImpl
+-              .create();
++        Optional<Camera2OneCameraManagerImpl> camera2HwManager = ForceApi1.isForced()
++              ? Optional.<Camera2OneCameraManagerImpl>absent()
++              : Camera2OneCameraManagerImpl.create();
+         if (camera2HwManager.isPresent()) {
+             return camera2HwManager.get();
+         }
+diff --git a/src/com/android/camera/one/config/OneCameraFeatureConfigCreator.java b/src/com/android/camera/one/config/OneCameraFeatureConfigCreator.java
+index dc7f9003f..7c50092b6 100644
+--- a/src/com/android/camera/one/config/OneCameraFeatureConfigCreator.java
++++ b/src/com/android/camera/one/config/OneCameraFeatureConfigCreator.java
+@@ -41,7 +41,7 @@ public class OneCameraFeatureConfigCreator {
+     public static OneCameraFeatureConfig createDefault(ContentResolver contentResolver,
+             MemoryManager memoryManager) {
+         // Enable CaptureModule on all M devices.
+-        boolean useCaptureModule = true;
++        boolean useCaptureModule = !GservicesHelper.isCaptureModuleDisabled(contentResolver);
+         Log.i(TAG, "CaptureModule? " + useCaptureModule);
+ 
+         // HDR+ has multiple levels of support.
+diff --git a/src/com/android/camera/util/ForceApi1.java b/src/com/android/camera/util/ForceApi1.java
+new file mode 100644
+index 000000000..7eb6a5761
+--- /dev/null
++++ b/src/com/android/camera/util/ForceApi1.java
+@@ -0,0 +1,69 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.camera.util;
++
++import com.android.camera.debug.Log;
++
++import java.lang.reflect.Method;
++
++/**
++ * Switch that keeps the whole app on the camera API 1
++ * ({@link android.hardware.Camera}) code paths.
++ *
++ * <p>Needed on devices whose cameras are HAL1-only, where the camera2 API
++ * cannot describe or open the cameras. Controlled by the system property
++ * {@code persist.camera.app.force_api1}; anything other than an explicit
++ * "false" or "0" (including an unset or unreadable property) means forced.
++ * The value is read once per process.</p>
++ */
++public final class ForceApi1 {
++    private static final Log.Tag TAG = new Log.Tag("ForceApi1");
++
++    public static final String PROPERTY = "persist.camera.app.force_api1";
++
++    private static Boolean sForced;
++
++    private ForceApi1() {
++    }
++
++    /**
++     * @return Whether only the camera API 1 may be used by this app.
++     */
++    public static synchronized boolean isForced() {
++        if (sForced == null) {
++            String value = readProperty(PROPERTY, "true").trim();
++            sForced = !("false".equalsIgnoreCase(value) || "0".equals(value));
++            Log.i(TAG, PROPERTY + "=" + value + " -> force API1: " + sForced);
++        }
++        return sForced;
++    }
++
++    // Same approach as com.android.ex.camera2.portability.util.SystemProperties:
++    // the app is built against the SDK, so android.os.SystemProperties is
++    // reached through reflection.
++    private static String readProperty(String key, String defaultValue) {
++        try {
++            final Class<?> systemProperties = Class.forName("android.os.SystemProperties");
++            final Method get = systemProperties.getMethod("get", String.class, String.class);
++            String value = (String) get.invoke(null, key, defaultValue);
++            return value != null ? value : defaultValue;
++        } catch (Exception e) {
++            Log.e(TAG, "Could not read " + key + ", using " + defaultValue, e);
++            return defaultValue;
++        }
++    }
++}
+diff --git a/src_pd/com/android/camera/util/GservicesHelper.java b/src_pd/com/android/camera/util/GservicesHelper.java
+index f11580a0f..b7ab6d20a 100644
+--- a/src_pd/com/android/camera/util/GservicesHelper.java
++++ b/src_pd/com/android/camera/util/GservicesHelper.java
+@@ -30,7 +30,8 @@ public class GservicesHelper {
+     }
+ 
+     public static boolean isCaptureModuleDisabled(ContentResolver contentResolver) {
+-        return false;
++        // CaptureModule is camera2-only.
++        return ForceApi1.isForced();
+     }
+ 
+     public static boolean isJankStatisticsEnabled(ContentResolver contentResolver) {
+@@ -55,7 +56,7 @@ public class GservicesHelper {
+ 
+     public static boolean useCamera2ApiThroughPortabilityLayer(ContentResolver contentResolver) {
+         // Use the camera2 API by default. This only affects PhotoModule on L.
+-        return true;
++        return !ForceApi1.isForced();
+     }
+ 
+     public static boolean isGcamEnabled(ContentResolver contentResolver) {

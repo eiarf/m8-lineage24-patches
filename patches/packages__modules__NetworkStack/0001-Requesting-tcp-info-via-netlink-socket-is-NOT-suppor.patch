@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yaroslav Zviezda <acroreiser@gmail.com>
+Date: Thu, 10 Dec 2026 19:33:20 +0000
+Subject: [PATCH] Requesting tcp info via netlink socket is NOT supported
+
+Ported from LineageOS-UL ca7e27a6185f6b578d3199574b6705f35451397e for
+Android 17 (rewritten).
+
+The original change made TcpSocketTracker.Dependencies
+.isTcpInfoParsingSupported() return false for every device (after
+bringing that method back with 42554d3ebd615b92d1c002d04a51f34dd8e1d7d6),
+which disables the TCP based data stall detection. The method no longer
+exists on Android 17.
+
+The reason it cannot work on the kernels LineageOS-UL targets is that
+their struct tcp_info is too short: TcpInfo needs tcpi_segs_in and
+tcpi_segs_out, which were added in Linux 4.2, and TcpInfo.parse() fails
+(and logs an error) for every socket of every poll otherwise.
+
+What changed: instead of a build time switch, TcpSocketTracker notices
+the first INET_DIAG_INFO attribute that is too short to hold those
+fields, logs it once and stops polling. pollSocketsInfo() then returns
+false, like it does when a poll fails, so NetworkMonitor skips the TCP
+based evaluation. Kernels with a complete tcp_info are not affected.
+---
+ .../networkstack/netlink/TcpSocketTracker.java      | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/src/com/android/networkstack/netlink/TcpSocketTracker.java b/src/com/android/networkstack/netlink/TcpSocketTracker.java
+index 5fc1ab495..73775b2a3 100644
+--- a/src/com/android/networkstack/netlink/TcpSocketTracker.java
++++ b/src/com/android/networkstack/netlink/TcpSocketTracker.java
+@@ -138,6 +138,10 @@ public class TcpSocketTracker {
+     // TODO: Remove doze mode solution since uid networking blocked traffic is filtered out by
+     //  the info provided by bpf maps.
+     private boolean mInDozeMode = false;
++    // Set once the kernel has returned a tcp_info that is too short to contain the counters
++    // this class needs (segs_in/segs_out only exist since Linux 4.2). Polling is pointless
++    // from then on, see pollSocketsInfo(). Only accessed from the polling thread.
++    private boolean mTcpInfoUnsupportedByKernel = false;
+ 
+     // These variables are initialized when the NetworkMonitor enters DefaultState,
+     // and can only be accessed on the NetworkMonitor state machine thread after
+@@ -287,6 +291,9 @@ public class TcpSocketTracker {
+         // TODO: Traffic may be restricted by other reason. Get the restriction info from bpf in T+.
+         if (mInDozeMode) return false;
+ 
++        // Same result as a failed poll: TCP based data stall detection is not available.
++        if (mTcpInfoUnsupportedByKernel) return false;
++
+         FileDescriptor fd = null;
+ 
+         try {
+@@ -478,6 +485,12 @@ public class TcpSocketTracker {
+                 mark = nlattr.getValueAsInteger();
+             } else if (nlattr.nla_type == NetlinkUtils.INET_DIAG_INFO) {
+                 tcpInfo = TcpInfo.parse(nlattr.getValueAsByteBuffer(), nlattr.getAlignedLength());
++                if (tcpInfo == null && !mTcpInfoUnsupportedByKernel
++                        && TcpInfo.SEGS_IN_OFFSET + Integer.BYTES > nlattr.getAlignedLength()) {
++                    loge("Kernel tcp_info is too short (" + nlattr.getAlignedLength()
++                            + " bytes), disabling TCP socket polling", null);
++                    mTcpInfoUnsupportedByKernel = true;
++                }
+             }
+         }
+         final SocketInfo info = new SocketInfo(tcpInfo, family, mark, time, uid, cookie, dstPort);

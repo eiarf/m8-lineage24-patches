@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: khalvat-M <mmba313@gmail.com>
+Date: Thu, 10 Dec 2026 19:24:54 +0000
+Subject: [PATCH] netbpfload: Support no-bpf usecase
+
+Ported from LineageOS-UL fce09cc548618e12ca62289c66d902d4d08c280a for
+Android 17 (rewritten).
+
+The LineageOS-UL change made the Android 14 netbpfload ignore the
+individual failures. The Android 17 NetBpfLoad.cpp has many more fatal
+steps (kernel version gates up to 5.15, the 32-bit kernel gate, bpffs
+directory creation, bpfGetNextProgId/MapId sanity checks, the stats map
+writes and the exec of the platform bpfloader), and every non-zero exit
+reboots the device through reboot_on_failure.
+
+Instead of relaxing each step, detect a kernel without the bpf(2) system
+call once at the top of doLoad() with isBpfLessKernel() (a runtime probe,
+see KernelUtils.h), log it, set bpf.progs_loaded=1 and exit successfully
+without loading anything and without executing the platform bpfloader.
+Kernels that do have bpf() are not affected: all gates stay fatal.
+
+This also covers what these LineageOS-UL commits did on Android 14:
+ - dc76351e444016e0604a4cbd1d0b2716d77e54db "[UL] [DNM] netbpfload:
+   Disable reboot on failure" (the rc file is left untouched, a real
+   loader failure on an eBPF capable kernel still reboots)
+ - android_system_bpf 5519c18abea64769e65f6773590195ac5d54af50 and
+   f716d9a8f44d90f5b2fbf78716b287b941612894 "Support no-bpf usecase"
+   (the platform bpfloader is never started on such a kernel).
+---
+ bpf/loader/NetBpfLoad.cpp | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/bpf/loader/NetBpfLoad.cpp b/bpf/loader/NetBpfLoad.cpp
+index 7ba3247dcc..dd2b9c5c86 100644
+--- a/bpf/loader/NetBpfLoad.cpp
++++ b/bpf/loader/NetBpfLoad.cpp
+@@ -1546,6 +1546,22 @@ static int doLoad(char** argv, char * const envp[]) {
+         return 2;
+     }
+ 
++    // A kernel without the bpf(2) system call cannot load anything: every step below
++    // (the version gates, bpffs directory creation, program & map loading, and the platform
++    // bpfloader this would exec into) can only fail, which 'reboot_on_failure' in the rc
++    // file turns into a boot loop. Report the situation loudly and let the boot continue:
++    // 'on load-bpf-programs' only waits for bpf.progs_loaded=1 before starting netd.
++    // All users of the (now missing) programs and maps must check isBpfLessKernel() too.
++    if (isBpfLessKernel()) {
++        ALOGE("Kernel %07x has no bpf() system call: NOT loading any bpf programs or maps. "
++              "eBPF based traffic accounting and firewalling are unavailable.", kernelVer);
++        if (!SetProperty("bpf.progs_loaded", "1")) {
++            ALOGE("Failed to set bpf.progs_loaded property to 1.");
++            return 125;
++        }
++        return 0;
++    }
++
+     // both S and T require kernel 4.9 (and eBpf support)
+     // (this also guarantees 'kernelVer' isn't an invalid uninitialized 0)
+     if (!isAtLeastKernelVersion(4, 9)) {

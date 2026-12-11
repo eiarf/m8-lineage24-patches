@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andy CrossGate Yan <GeForce8800Ultra@gmail.com>
+Date: Thu, 10 Dec 2026 19:18:32 +0000
+Subject: [PATCH] SurfaceFlinger: Disable SF HWC backpressure
+
+Ported from LineageOS-UL f91ace61 (android_frameworks_native,
+lineage-21.0) for Android 17. The check moved: commit() no longer tests
+pacesetterFrameTarget.isFramePending() but
+pacesetterFrameTargetPtr->wouldBackpressureHwc(), so the property gate
+persist.sys.enable_sf_hwc_backpressure (default true, i.e. no behaviour
+change unless a device sets it to false) is applied there. The old
+debug.sf.disable_backpressure property no longer exists in Android 17.
+---
+ services/surfaceflinger/SurfaceFlinger.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
+index 9128394aa1..6f6a20fa9b 100644
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -3066,7 +3066,8 @@ bool SurfaceFlinger::commit(PhysicalDisplayId pacesetterId,
+         }
+     }
+ 
+-    if (pacesetterFrameTargetPtr->wouldBackpressureHwc()) {
++    if (base::GetBoolProperty("persist.sys.enable_sf_hwc_backpressure"s, true) &&
++        pacesetterFrameTargetPtr->wouldBackpressureHwc()) {
+         if (mBackpressureGpuComposition || pacesetterFrameTargetPtr->didMissHwcFrame()) {
+             mScheduler->getVsyncSchedule()->getTracker().onFrameMissed(
+                     pacesetterFrameTargetPtr->expectedPresentTime());

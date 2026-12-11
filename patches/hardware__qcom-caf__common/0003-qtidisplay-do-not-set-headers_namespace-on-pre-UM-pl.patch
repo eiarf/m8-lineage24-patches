@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Muse (for eiarf)" <eiarf@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:18:21 +0000
+Subject: [PATCH] qtidisplay: do not set headers_namespace on pre-UM platforms
+
+The pre-UM display HALs (hardware/qcom-caf/msm8974/display etc.) are
+Android.mk based and have no display_intf_headers module, and
+surfaceflinger turns on QCOM_UM_FAMILY code whenever the variable is
+set. Fixes: surfaceflinger depends on undefined module
+//hardware/qcom-caf/msm8974/display:display_intf_headers.
+
+Change-Id: Ibc361a2355862aaf0f96e79035f0c9083c0f8615
+---
+ BoardConfigQcom.mk | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/BoardConfigQcom.mk b/BoardConfigQcom.mk
+index e690ed8..9a98d39 100644
+--- a/BoardConfigQcom.mk
++++ b/BoardConfigQcom.mk
+@@ -468,7 +468,7 @@ ifneq ($(filter $(QSSI_SUPPORTED_PLATFORMS),$(TARGET_BOARD_PLATFORM)),)
+         $(call soong_config_set,qtidisplay,libdisplayconfig_qti_namespace,$(QCOM_SOONG_NAMESPACE))
+     endif
+     $(call soong_config_set,qtidisplay,headers_namespace,vendor/qcom/opensource/commonsys-intf/display)
+-else
++else ifeq ($(filter $(PRE_UM_PLATFORMS),$(TARGET_BOARD_PLATFORM)),)
+     $(call soong_config_set,qtidisplay,headers_namespace,$(QCOM_SOONG_NAMESPACE)/display)
+ endif
+ 

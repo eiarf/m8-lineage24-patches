@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NET worker <net@m8-work.local>
+Date: Thu, 10 Dec 2026 19:30:08 +0000
+Subject: [PATCH] Do not start eBPF-only features on kernels without bpf()
+
+Follow-up to "Support non-working BPF maps on old BPF-less kernel" for
+the Android 17 port: BpfMap emulates maps in-process when the kernel has
+no bpf(2) system call, which is fine for bookkeeping but must not be
+mistaken for working eBPF by code that needs programs or ring buffers.
+When BpfMap.isBpfLessKernel() is true:
+
+ - ConnectivityService does not create the LocalNetEventListener and
+   does not start the loopback event consumer: both open a bpf ring
+   buffer in native code (BpfRingbuf aborts when that fails);
+ - ConnectivityService does not create the DscpPolicyTracker;
+ - ClatCoordinator reports the clat ingress6/egress4 maps as unavailable
+   (no tc bpf offload is attempted, clatd translates in userspace) and
+   uses a process-unique substitute for the socket cookie, because
+   SO_COOKIE does not exist there and clatStart() would fail otherwise.
+   This is the Java side of LineageOS-UL
+   40ee2f897009b98242eefa96d595681432cdf829 "[UL] clatcoordinator:
+   Support no-bpf usecase";
+ - Tethering BpfCoordinator reports bpf offload as disabled, so
+   tethering uses the regular kernel forwarding set up through netd.
+
+Nothing changes on kernels that implement bpf().
+---
+ .../networkstack/tethering/BpfCoordinator.java   |  4 ++++
+ .../com/android/server/ConnectivityService.java  | 12 +++++++++---
+ .../server/connectivity/ClatCoordinator.java     | 16 ++++++++++++++++
+ 3 files changed, 29 insertions(+), 3 deletions(-)
+
+diff --git a/Tethering/src/com/android/networkstack/tethering/BpfCoordinator.java b/Tethering/src/com/android/networkstack/tethering/BpfCoordinator.java
+index 415c42155a..90b8a18aa6 100644
+--- a/Tethering/src/com/android/networkstack/tethering/BpfCoordinator.java
++++ b/Tethering/src/com/android/networkstack/tethering/BpfCoordinator.java
+@@ -2796,6 +2796,10 @@ public class BpfCoordinator {
+     }
+ 
+     private boolean isBpfEnabled() {
++        // A kernel without the bpf() system call has no tethering offload programs: BpfMap
++        // only emulates the maps in this process there, so they must not be treated as a
++        // working offload. Tethering then forwards in the kernel through netd as usual.
++        if (BpfMap.isBpfLessKernel()) return false;
+         final TetheringConfiguration config = mDeps.getTetherConfig();
+         return (config != null) ? config.isBpfOffloadEnabled() : true /* default value */;
+     }
+diff --git a/service/src/com/android/server/ConnectivityService.java b/service/src/com/android/server/ConnectivityService.java
+index 7682d50826..cb317f00ee 100644
+--- a/service/src/com/android/server/ConnectivityService.java
++++ b/service/src/com/android/server/ConnectivityService.java
+@@ -373,6 +373,7 @@ import com.android.modules.utils.build.SdkLevel;
+ import com.android.net.module.util.BaseNetdUnsolicitedEventListener;
+ import com.android.net.module.util.BinderUtils;
+ import com.android.net.module.util.BitUtils;
++import com.android.net.module.util.BpfMap;
+ import com.android.net.module.util.BpfUtils;
+ import com.android.net.module.util.CollectionUtils;
+ import com.android.net.module.util.ConnectivitySettingsUtils;
+@@ -2655,7 +2656,9 @@ public class ConnectivityService extends IConnectivityManager.Stub
+                 ? mDeps.makeMultiProxyTracker(mContext, mHandler)
+                 : mDeps.makeProxyTracker(mContext, mHandler);
+ 
+-        if (mDeps.isAtLeastB()) {
++        // The listener consumes a bpf ring buffer, which a kernel without the bpf() system
++        // call cannot provide.
++        if (mDeps.isAtLeastB() && !BpfMap.isBpfLessKernel()) {
+             mLocalNetEventListener = mDeps.getLocalNetEventListener(
+                     mContext,
+                     mHandler.getLooper(),
+@@ -2839,7 +2842,9 @@ public class ConnectivityService extends IConnectivityManager.Stub
+             // Even if it could, running on S would at least require mocking out the BPF map,
+             // otherwise the unit tests will fail on pre-T devices where the seccomp filter blocks
+             // the bpf syscall. http://aosp/1907693
+-            if (mDeps.isAtLeastT()) {
++            // Nor on a kernel without the bpf() system call: there is no program that could
++            // apply the policies, so leave the tracker (and DSCP policies) disabled.
++            if (mDeps.isAtLeastT() && !BpfMap.isBpfLessKernel()) {
+                 mDscpPolicyTracker = new DscpPolicyTracker();
+             }
+         } catch (ErrnoException e) {
+@@ -5082,7 +5087,8 @@ public class ConnectivityService extends IConnectivityManager.Stub
+             mSatisfiedByLocalNetworkMetrics.start();
+         }
+ 
+-        if (mBpfNetMaps.isLoopbackAccessMetricsEnabled()) {
++        // The consumer reads a bpf ring buffer, see mLocalNetEventListener.
++        if (!BpfMap.isBpfLessKernel() && mBpfNetMaps.isLoopbackAccessMetricsEnabled()) {
+             BpfEventPoller.nativeInitLoopbackEventConsumer();
+         }
+ 
+diff --git a/service/src/com/android/server/connectivity/ClatCoordinator.java b/service/src/com/android/server/connectivity/ClatCoordinator.java
+index 8266a87212..daad22efcf 100644
+--- a/service/src/com/android/server/connectivity/ClatCoordinator.java
++++ b/service/src/com/android/server/connectivity/ClatCoordinator.java
+@@ -60,6 +60,7 @@ import java.net.Inet6Address;
+ import java.net.InetAddress;
+ import java.nio.ByteBuffer;
+ import java.util.Objects;
++import java.util.concurrent.atomic.AtomicLong;
+ 
+ /**
+  * This coordinator is responsible for providing clat relevant functionality.
+@@ -144,6 +145,10 @@ public class ClatCoordinator {
+      */
+     @VisibleForTesting
+     public abstract static class Dependencies {
++        // Substitute for socket cookies on kernels without the bpf() system call, which do not
++        // have SO_COOKIE either. See getSocketCookie().
++        private static final AtomicLong sEmulatedSocketCookie = new AtomicLong();
++
+         /**
+           * Get netd.
+           */
+@@ -249,12 +254,21 @@ public class ClatCoordinator {
+          * Get socket cookie.
+          */
+         public long getSocketCookie(@NonNull FileDescriptor sock) throws IOException {
++            // SO_COOKIE does not exist on a kernel without the bpf() system call, and failing
++            // here would make clat unusable. The cookie is only used as the key of the cookie
++            // tag map, which BpfMap emulates in this process on such a kernel, so any value
++            // that is non-zero and unique within this process is sufficient.
++            if (BpfMap.isBpfLessKernel()) return sEmulatedSocketCookie.incrementAndGet();
+             return native_getSocketCookie(sock);
+         }
+ 
+         /** Get ingress6 BPF map. */
+         @Nullable
+         public IBpfMap<ClatIngress6Key, ClatIngress6Value> getBpfIngress6Map() {
++            // No clat bpf programs exist on a kernel without the bpf() system call: report
++            // the map as unavailable, which makes maybeStartBpf()/maybeStopBpf() no-ops,
++            // rather than filling an emulated map and trying to attach missing programs.
++            if (BpfMap.isBpfLessKernel()) return null;
+             try {
+                 // written from clatd.c
+                 return new BpfMap<>(CLAT_INGRESS6_MAP_PATH,
+@@ -268,6 +282,8 @@ public class ClatCoordinator {
+         /** Get egress4 BPF map. */
+         @Nullable
+         public IBpfMap<ClatEgress4Key, ClatEgress4Value> getBpfEgress4Map() {
++            // See getBpfIngress6Map().
++            if (BpfMap.isBpfLessKernel()) return null;
+             try {
+                 // written from clatd.c
+                 return new BpfMap<>(CLAT_EGRESS4_MAP_PATH,

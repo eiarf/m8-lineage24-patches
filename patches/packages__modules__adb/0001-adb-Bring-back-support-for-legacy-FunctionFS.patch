@@ -1,0 +1,579 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Muse (for eiarf)" <eiarf@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 20:17:16 +0000
+Subject: [PATCH] adb: Bring back support for legacy FunctionFS
+
+Android 10+ adbd only talks to FunctionFS through AIO (io_submit on the
+endpoint files). Kernels whose f_fs has no AIO support on endpoint files
+(e.g. Linux 3.4 without backports: no aio_read/aio_write in
+ffs_epfile_operations) reject every iocb with EINVAL, so USB adb never
+comes up.
+
+Add a legacy transport, daemon/usb_legacy.cpp, which serves the USB
+transport with plain blocking read()/write() calls on ep1/ep2 from one
+dedicated thread per direction, as adbd did before Android 10.
+
+This is a rework for Android 17 of LineageOS-UL commit
+32d660acfb493e620cb0978f77241317f6de5916 ("adb: Bring back support for
+legacy FunctionFS", Change-Id Ibaaf031c167d66e1f08957763b5353d71134b4e0,
+author Arne Coucheron <arco68@gmail.com>, signed off by Kyle Harrison
+<khwebmail@gmail.com>). The selection mechanism is kept:
+
+ * ro.adb.nonblocking_ffs=0 / persist.adb.nonblocking_ffs=0 (persist
+   wins) select the legacy transport at adbd start;
+ * otherwise the AIO transport is used, and if the kernel rejects the
+   very first AIO read with EINVAL, adbd switches to the legacy transport
+   for the rest of its life once that connection has been torn down.
+
+Differences from the original:
+
+ * The original re-used the host side usb_handle/UsbConnection plumbing
+   (transport_legacy.cpp, usb_dummy.cpp, LEGACY_FFS ifdefs in
+   transport.cpp/transport.h). That API changed on Android 17, so the
+   legacy transport is now a self-contained Connection subclass that is
+   registered exactly like UsbFfsConnection. transport.cpp, transport.h
+   and the host build are not touched.
+ * sys.usb.ffs.aio_compat=1 (the AOSP property that means "no AIO on
+   FunctionFS") now also selects the legacy transport directly. In the
+   original it chose between synchronous I/O and the Android 9 style
+   blocking AIO inside the legacy code; the latter is dropped, the legacy
+   transport is always synchronous.
+ * The AIO probe result is kept in an atomic instead of an unsynchronized
+   std::optional shared between threads.
+ * Reader/writer threads are interrupted with a signal on Stop(), so
+   kicking the transport cannot hang on a blocking endpoint read.
+
+With none of the properties set, behaviour is unchanged for devices with
+working FunctionFS AIO.
+
+Change-Id: Ibaaf031c167d66e1f08957763b5353d71134b4e0
+---
+ Android.bp            |   1 +
+ daemon/usb.cpp        |  52 +++++-
+ daemon/usb_legacy.cpp | 370 ++++++++++++++++++++++++++++++++++++++++++
+ daemon/usb_legacy.h   |  26 +++
+ 4 files changed, 448 insertions(+), 1 deletion(-)
+ create mode 100644 daemon/usb_legacy.cpp
+ create mode 100644 daemon/usb_legacy.h
+
+diff --git a/Android.bp b/Android.bp
+index 8fe10de2..8b3dffd7 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -623,6 +623,7 @@ cc_library_static {
+                 "daemon/property_monitor.cpp",
+                 "daemon/usb.cpp",
+                 "daemon/usb_ffs.cpp",
++                "daemon/usb_legacy.cpp",
+                 "daemon/watchdog.cpp",
+             ],
+             shared_libs: [
+diff --git a/daemon/usb.cpp b/daemon/usb.cpp
+index dedf9ac3..18e39208 100644
+--- a/daemon/usb.cpp
++++ b/daemon/usb.cpp
+@@ -32,6 +32,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <future>
+ #include <memory>
+ #include <mutex>
+@@ -51,6 +52,7 @@
+ #include "apacket_reader.h"
+ #include "daemon/property_monitor.h"
+ #include "daemon/usb_ffs.h"
++#include "daemon/usb_legacy.h"
+ #include "sysdeps/chrono.h"
+ #include "transfer_id.h"
+ #include "transport.h"
+@@ -58,6 +60,15 @@
+ 
+ using android::base::StringPrintf;
+ 
++// We can't find out whether the kernel supports AIO on FunctionFS endpoints until we submit the
++// first read: kernels without it (e.g. Linux 3.4 without backports) reject the iocb with EINVAL.
++enum class FfsAioSupport {
++    kUnknown,
++    kSupported,
++    kUnsupported,
++};
++static std::atomic<FfsAioSupport> gFfsAioSupport{FfsAioSupport::kUnknown};
++
+ // Not all USB controllers support operations larger than 16k, so don't go above that.
+ // Also, each submitted operation does an allocation in the kernel of that size, so we want to
+ // minimize our queue depth while still maintaining a deep enough queue to keep the USB stack fed.
+@@ -588,10 +599,20 @@ struct UsbFfsConnection : public Connection {
+         block->pending = true;
+         struct iocb* iocb = &block->control;
+         if (io_submit(aio_context_.get(), 1, &iocb) != 1) {
++            if (errno == EINVAL && gFfsAioSupport == FfsAioSupport::kUnknown) {
++                // usb_ffs_open_thread switches to the legacy implementation once this
++                // connection has been torn down.
++                gFfsAioSupport = FfsAioSupport::kUnsupported;
++                HandleError("failed to submit first read: AIO on FunctionFS is not supported");
++                return false;
++            }
+             HandleError(StringPrintf("failed to submit read: %s", strerror(errno)));
+             return false;
+         }
+ 
++        if (gFfsAioSupport == FfsAioSupport::kUnknown) {
++            gFfsAioSupport = FfsAioSupport::kSupported;
++        }
+         return true;
+     }
+ 
+@@ -740,6 +761,13 @@ static void usb_ffs_open_thread() {
+     });
+ 
+     while (true) {
++        if (gFfsAioSupport == FfsAioSupport::kUnsupported) {
++            LOG(WARNING) << "kernel does not support AIO on FunctionFS, "
++                         << "falling back to legacy FunctionFS";
++            usb_ffs_legacy_open_thread();
++            return;
++        }
++
+         unique_fd control;
+         unique_fd bulk_out;
+         unique_fd bulk_in;
+@@ -766,6 +794,28 @@ static void usb_ffs_open_thread() {
+     }
+ }
+ 
++// Whether to skip the AIO implementation and go straight to the legacy, synchronous FunctionFS
++// implementation (daemon/usb_legacy.cpp). Devices whose kernel lacks AIO on FunctionFS endpoints
++// request it with any of:
++//   ro.adb.nonblocking_ffs=0 / persist.adb.nonblocking_ffs=0 (persist wins when both are set)
++//   sys.usb.ffs.aio_compat=1
++// With none of them set, the AIO implementation is used, and usb_ffs_open_thread only falls back
++// if the kernel rejects the first AIO read.
++static bool usb_ffs_use_legacy() {
++    bool use_nonblocking = android::base::GetBoolProperty(
++            "persist.adb.nonblocking_ffs",
++            android::base::GetBoolProperty("ro.adb.nonblocking_ffs", true));
++    if (!use_nonblocking) {
++        return true;
++    }
++
++    return android::base::GetBoolProperty("sys.usb.ffs.aio_compat", false);
++}
++
+ void usb_init() {
+-    std::thread(usb_ffs_open_thread).detach();
++    if (usb_ffs_use_legacy()) {
++        std::thread(usb_ffs_legacy_open_thread).detach();
++    } else {
++        std::thread(usb_ffs_open_thread).detach();
++    }
+ }
+diff --git a/daemon/usb_legacy.cpp b/daemon/usb_legacy.cpp
+new file mode 100644
+index 00000000..cb6ae0f0
+--- /dev/null
++++ b/daemon/usb_legacy.cpp
+@@ -0,0 +1,370 @@
++/*
++ * Copyright (C) 2007 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#define TRACE_TAG USB
++
++#include <sys/types.h>
++#include <unistd.h>
++
++// sysdeps.h poisons write() in favour of adb_write(), which retries on EINTR. The legacy
++// FunctionFS path has to see EINTR in order to be able to stop a blocked writer (see
++// UsbFfsLegacyConnection::Stop), so wrap the raw syscall before sysdeps.h is included.
++static inline ssize_t usb_ffs_legacy_write(int fd, const void* buf, size_t len) {
++    return write(fd, buf, len);
++}
++
++#include "sysdeps.h"
++
++#include "daemon/usb_legacy.h"
++
++#include <errno.h>
++#include <pthread.h>
++#include <signal.h>
++#include <string.h>
++
++#include <algorithm>
++#include <atomic>
++#include <condition_variable>
++#include <deque>
++#include <future>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++
++#include <android-base/logging.h>
++
++#include "adb.h"
++#include "adb_trace.h"
++#include "adb_unique_fd.h"
++#include "adb_utils.h"
++#include "daemon/usb_ffs.h"
++#include "sysdeps/chrono.h"
++#include "transport.h"
++#include "types.h"
++
++// Not all USB controllers support operations larger than 16k, so don't go above that.
++static constexpr size_t kUsbFfsLegacyBulkSize = 16384;
++
++// Signal used to get the reader/writer threads out of a blocking read()/write() on a FunctionFS
++// endpoint. This is the same signal the AIO implementation in daemon/usb.cpp uses.
++static constexpr int kUsbFfsLegacyInterruptionSignal = SIGUSR1;
++
++// Connection that talks to FunctionFS with blocking read()/write() calls on the bulk endpoints,
++// one dedicated thread per direction, as adbd did before Android 10.
++struct UsbFfsLegacyConnection : public Connection {
++    UsbFfsLegacyConnection(unique_fd control, unique_fd read, unique_fd write,
++                           std::promise<void> destruction_notifier)
++        : destruction_notifier_(std::move(destruction_notifier)),
++          control_fd_(std::move(control)),
++          read_fd_(std::move(read)),
++          write_fd_(std::move(write)) {
++        VLOG(USB) << "UsbFfsLegacyConnection constructed";
++    }
++
++    ~UsbFfsLegacyConnection() {
++        VLOG(USB) << "UsbFfsLegacyConnection being destroyed";
++
++        // The transport is on its way out, nothing may be reported to it from here on.
++        std::call_once(error_flag_, []() {});
++        Stop();
++
++        // We need to explicitly close our file descriptors before we notify our destruction,
++        // because the thread listening on the future will immediately try to reopen the endpoint.
++        control_fd_.reset();
++        read_fd_.reset();
++        write_fd_.reset();
++
++        destruction_notifier_.set_value();
++    }
++
++    virtual bool Write(std::unique_ptr<apacket> packet) override final {
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            write_queue_.emplace_back(std::move(packet));
++        }
++
++        cv_.notify_one();
++        return true;
++    }
++
++    virtual bool Start() override final {
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (started_) {
++            LOG(FATAL) << "UsbFfsLegacyConnection started multiple times";
++        }
++
++        read_thread_ = std::thread([this]() { ReadLoop(); });
++        write_thread_ = std::thread([this]() { WriteLoop(); });
++        started_ = true;
++        return true;
++    }
++
++    virtual void Stop() override final {
++        {
++            // Serialize concurrent callers, so that nobody returns from Stop() while the threads
++            // are still running. The reader/writer threads never take this mutex.
++            std::lock_guard<std::mutex> stop_lock(stop_mutex_);
++            {
++                std::lock_guard<std::mutex> lock(mutex_);
++                if (!started_ || stopped_) {
++                    return;
++                }
++                stopped_ = true;
++            }
++
++            cv_.notify_all();
++            InterruptAndJoin(&read_thread_, read_done_);
++            InterruptAndJoin(&write_thread_, write_done_);
++        }
++
++        ReportError("requested stop");
++    }
++
++    virtual bool DoTlsHandshake(RSA* key, std::string* auth_key) override final {
++        // TODO: support TLS for usb connections.
++        LOG(FATAL) << "Not supported yet.";
++        return false;
++    }
++
++  private:
++    // Kick a thread out of a blocking FunctionFS read()/write() until it has left its I/O loop,
++    // then reap it.
++    static void InterruptAndJoin(std::thread* thread, const std::atomic<bool>& done) {
++        if (!thread->joinable()) {
++            return;
++        }
++
++        pthread_t handle = thread->native_handle();
++        while (!done) {
++            // Give the thread a chance to notice stopped_ on its own first.
++            std::this_thread::sleep_for(10ms);
++            if (done) {
++                break;
++            }
++
++            int rc = pthread_kill(handle, kUsbFfsLegacyInterruptionSignal);
++            if (rc != 0) {
++                if (rc != ESRCH) {
++                    LOG(ERROR) << "failed to send interruption signal to UsbFfsLegacy thread: "
++                               << strerror(rc);
++                }
++                break;
++            }
++        }
++
++        thread->join();
++    }
++
++    void ReportError(const std::string& error) {
++        std::call_once(error_flag_, [&]() {
++            if (transport_) {
++                transport_->HandleError(error);
++            }
++        });
++    }
++
++    // Read exactly len bytes from the bulk-out endpoint.
++    bool ReadFully(void* data, size_t len) {
++        char* buf = static_cast<char*>(data);
++        while (len > 0) {
++            if (stopped_) {
++                return false;
++            }
++
++            size_t read_len = std::min(kUsbFfsLegacyBulkSize, len);
++            int n = unix_read_interruptible(read_fd_.get(), buf, read_len);
++            if (n < 0) {
++                if (errno == EINTR) {
++                    // Either we were told to stop (checked above), or a stray signal.
++                    continue;
++                }
++                PLOG(ERROR) << "UsbFfsLegacy: read from bulk-out endpoint failed";
++                return false;
++            }
++
++            // n == 0 is a zero length packet, which the host sends after a transfer whose size is
++            // a multiple of the endpoint's packet size: not an EOF, just keep reading.
++            buf += n;
++            len -= n;
++        }
++        return true;
++    }
++
++    // Write exactly len bytes to the bulk-in endpoint.
++    bool WriteFully(const void* data, size_t len) {
++        const char* buf = static_cast<const char*>(data);
++        while (len > 0) {
++            if (stopped_) {
++                return false;
++            }
++
++            // The kernel allocates a contiguous buffer for each write, and not all USB
++            // controllers cope with large requests: split large writes into smaller chunks.
++            size_t write_len = std::min(kUsbFfsLegacyBulkSize, len);
++            ssize_t n = usb_ffs_legacy_write(write_fd_.get(), buf, write_len);
++            if (n < 0) {
++                if (errno == EINTR) {
++                    // Either we were told to stop (checked above), or a stray signal.
++                    continue;
++                }
++                PLOG(ERROR) << "UsbFfsLegacy: write to bulk-in endpoint failed";
++                return false;
++            } else if (n == 0) {
++                LOG(ERROR) << "UsbFfsLegacy: write to bulk-in endpoint made no progress";
++                return false;
++            }
++
++            buf += n;
++            len -= n;
++        }
++        return true;
++    }
++
++    void ReadLoop() {
++        adb_thread_setname("UsbFfsLegacy-rd");
++        VLOG(USB) << "UsbFfsLegacy read thread spawned";
++
++        const char* error = "read failed";
++        while (!stopped_) {
++            auto packet = std::make_unique<apacket>();
++            if (!ReadFully(&packet->msg, sizeof(packet->msg))) {
++                break;
++            }
++
++            // Packets are framed by reading exactly as many bytes as the header announces, so a
++            // corrupt header means that we lost synchronization with the host: start over.
++            if (packet->msg.magic != (packet->msg.command ^ 0xffffffff)) {
++                error = "read packet header with invalid magic";
++                break;
++            }
++
++            if (packet->msg.data_length > MAX_PAYLOAD) {
++                error = "read packet header with oversized payload";
++                break;
++            }
++
++            if (packet->msg.data_length != 0) {
++                packet->payload.resize(packet->msg.data_length);
++                if (!ReadFully(packet->payload.data(), packet->payload.size())) {
++                    break;
++                }
++            }
++
++            VLOG(USB) << "USB read: " << dump_header(&packet->msg);
++            transport_->HandleRead(std::move(packet));
++        }
++
++        read_done_ = true;
++        if (!stopped_) {
++            ReportError(error);
++        }
++    }
++
++    void WriteLoop() {
++        adb_thread_setname("UsbFfsLegacy-wr");
++        VLOG(USB) << "UsbFfsLegacy write thread spawned";
++
++        while (true) {
++            std::unique_ptr<apacket> packet;
++            {
++                std::unique_lock<std::mutex> lock(mutex_);
++                cv_.wait(lock, [this]() { return stopped_ || !write_queue_.empty(); });
++                if (stopped_) {
++                    break;
++                }
++
++                packet = std::move(write_queue_.front());
++                write_queue_.pop_front();
++            }
++
++            VLOG(USB) << "USB write: " << dump_header(&packet->msg);
++            if (!WriteFully(&packet->msg, sizeof(packet->msg))) {
++                break;
++            }
++
++            if (!packet->payload.empty() &&
++                !WriteFully(packet->payload.data(), packet->payload.size())) {
++                break;
++            }
++        }
++
++        write_done_ = true;
++        if (!stopped_) {
++            ReportError("write failed");
++        }
++    }
++
++    // Held for the whole duration of Stop().
++    std::mutex stop_mutex_;
++
++    // Protects started_, write_queue_ and writes to stopped_.
++    std::mutex mutex_;
++    std::condition_variable cv_;
++    bool started_ = false;
++    std::atomic<bool> stopped_{false};
++    std::deque<std::unique_ptr<apacket>> write_queue_;
++
++    std::thread read_thread_;
++    std::thread write_thread_;
++
++    // Set by the threads once they will not issue any further I/O on the endpoints.
++    std::atomic<bool> read_done_{false};
++    std::atomic<bool> write_done_{false};
++
++    std::once_flag error_flag_;
++    std::promise<void> destruction_notifier_;
++
++    unique_fd control_fd_;
++    unique_fd read_fd_;
++    unique_fd write_fd_;
++};
++
++void usb_ffs_legacy_open_thread() {
++    adb_thread_setname("usb legacy ffs");
++    LOG(INFO) << "using legacy (synchronous) FunctionFS transport";
++
++    // Install a no-op handler for the interruption signal. This deliberately goes through
++    // sigaction() without SA_RESTART (signal() would set it): a reader that is waiting for the
++    // endpoint to be enabled must fail with EINTR instead of being restarted by the kernel.
++    struct sigaction sa = {};
++    sa.sa_handler = [](int) {};
++    sigemptyset(&sa.sa_mask);
++    sa.sa_flags = 0;
++    if (sigaction(kUsbFfsLegacyInterruptionSignal, &sa, nullptr) != 0) {
++        PLOG(FATAL) << "failed to install interruption signal handler";
++    }
++
++    while (true) {
++        unique_fd control;
++        unique_fd bulk_out;
++        unique_fd bulk_in;
++        if (!open_functionfs(&control, &bulk_out, &bulk_in)) {
++            std::this_thread::sleep_for(1s);
++            continue;
++        }
++
++        atransport* transport = new atransport(kTransportUsb);
++        transport->name = "UsbFfsLegacy";
++        std::promise<void> destruction_notifier;
++        std::future<void> future = destruction_notifier.get_future();
++        transport->SetConnection(std::make_unique<UsbFfsLegacyConnection>(
++                std::move(control), std::move(bulk_out), std::move(bulk_in),
++                std::move(destruction_notifier)));
++        register_transport(transport);
++        future.wait();
++    }
++}
+diff --git a/daemon/usb_legacy.h b/daemon/usb_legacy.h
+new file mode 100644
+index 00000000..b3924294
+--- /dev/null
++++ b/daemon/usb_legacy.h
+@@ -0,0 +1,26 @@
++/*
++ * Copyright (C) 2017 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++// Legacy FunctionFS transport for kernels whose FunctionFS endpoint files do not implement AIO
++// (no aio_read/aio_write/read_iter/write_iter, e.g. Linux 3.4 without backports).
++//
++// Opens the FunctionFS endpoints and serves USB transports with plain blocking read()/write()
++// calls on the bulk endpoints, the way adbd did before Android 10.
++//
++// Runs the open loop on the calling thread and never returns.
++void usb_ffs_legacy_open_thread();

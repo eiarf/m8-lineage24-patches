@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Muse (for eiarf)" <eiarf@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 13:16:30 +0000
+Subject: [PATCH] libprocessgroup: skip optional controller activation outside
+ cgroup v2
+
+On kernels without cgroup v2 the process groups live in a named cgroup v1
+hierarchy on /sys/fs/cgroup, which has no cgroup.subtree_control file.
+Trying to activate the optional memory controller there fails for every
+process group that init creates:
+  init: Activation of cgroup controller +memory failed in path
+    /sys/fs/cgroup/system/uid_0: Permission denied
+(114 lines in the first 16 minutes after boot on the HTC One M8, kernel
+3.4.) When the directory has no cgroup.subtree_control there is nothing to
+activate, so skip optional controllers quietly. Required controllers and
+real write errors behave as before.
+
+Own design, follows the cgroup v1 fallback added in 052716a37.
+Not compiled yet, not tested on the device.
+
+Change-Id: I32df184653b2b153b587a889de664805eb0c57b9
+---
+ libprocessgroup/util/util.cpp | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/libprocessgroup/util/util.cpp b/libprocessgroup/util/util.cpp
+index 3a25c4b5e..111c1637a 100644
+--- a/libprocessgroup/util/util.cpp
++++ b/libprocessgroup/util/util.cpp
+@@ -240,7 +240,14 @@ bool ActivateControllers(const std::string& path, const CgroupDescriptorMap& des
+         if (flags & CGROUPRC_CONTROLLER_FLAG_NEEDS_ACTIVATION && depth < max_activation_depth) {
+             std::string str("+");
+             str.append(descriptor.controller()->name());
+-            if (!android::base::WriteStringToFile(str, path + "/cgroup.subtree_control")) {
++            const std::string subtree_control = path + "/cgroup.subtree_control";
++            if ((flags & CGROUPRC_CONTROLLER_FLAG_OPTIONAL) &&
++                access(subtree_control.c_str(), F_OK) != 0 && errno == ENOENT) {
++                // Not a cgroup v2 directory (named v1 hierarchy on old kernels): nothing to
++                // activate for an optional controller.
++                continue;
++            }
++            if (!android::base::WriteStringToFile(str, subtree_control)) {
+                 if (flags & CGROUPRC_CONTROLLER_FLAG_OPTIONAL) {
+                     PLOG(WARNING) << "Activation of cgroup controller " << str
+                                   << " failed in path " << path;

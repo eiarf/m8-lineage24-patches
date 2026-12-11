@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Muse (for eiarf)" <eiarf@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 16:58:49 +0000
+Subject: [PATCH] am: do not kill system_server when no process group hierarchy
+ exists (ENOENT)
+
+Children of the webview/app zygotes get their process group from
+system_server. On kernels without a cgroup v2 hierarchy (m8, 3.4)
+createProcessGroup() returns -ENOENT and the AssertionError took the whole
+system down as soon as an app started a sandboxed WebView renderer
+(seen on the user build, clean data, 2026-12-11 23:49 WIB).
+LineageOS-UL 927e523 removed the assertion for every kernel; keep it for
+other errors and tolerate ENOENT only, matching the zygote-side check of
+58e3f42e8815.
+
+Change-Id: Ic902ad7f07e0909898dadd20f55c448fad97411f
+---
+ services/core/java/com/android/server/am/ProcessList.java | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/services/core/java/com/android/server/am/ProcessList.java b/services/core/java/com/android/server/am/ProcessList.java
+index d8e2cfaae067..658f590066b4 100644
+--- a/services/core/java/com/android/server/am/ProcessList.java
++++ b/services/core/java/com/android/server/am/ProcessList.java
+@@ -2691,7 +2691,11 @@ public final class ProcessList extends ProcessListInternal
+                             String errorStr = "Unable to create process group for "
+                                 + app.processName + " (uid: " + uid + ", pid: " + startResult.pid
+                                 + "), errno: " + res;
+-                            if (res == -OsConstants.ESRCH) {
++                            if (res == -OsConstants.ESRCH || res == -OsConstants.ENOENT) {
++                                // ENOENT: no process group hierarchy is mounted at all
++                                // (kernels without cgroup v2, e.g. 3.4). The zygote already
++                                // tolerates this for regular apps; do the same for children
++                                // of the webview/app zygotes instead of killing system_server.
+                                 Slog.e(ActivityManagerService.TAG, errorStr);
+                             } else {
+                                 throw new AssertionError(errorStr);

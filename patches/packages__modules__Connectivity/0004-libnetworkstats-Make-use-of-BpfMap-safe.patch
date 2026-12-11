@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: z3DD3r <z3dd3r@gmail.com>
+Date: Thu, 10 Dec 2026 19:25:24 +0000
+Subject: [PATCH] libnetworkstats: Make use of BpfMap safe
+
+Ported from LineageOS-UL c8a2f9a6993ce95ab502cd1ca90c00da69782639 for
+Android 17 (rewritten).
+
+The original change replaced the path constructors of the static BpfMap
+objects in libnetworkstats with init() calls, because the constructors
+abort() when the pinned map cannot be opened. On Android 17 there are
+more such static maps (getIfaceIndexNameMap(), getIfaceStatsMap(),
+appUidStatsMap, configurationMap, statsMapA/B) and other users of the
+path constructors, all of which go through BpfMapRO::abortOnMismatch().
+
+Fix it in that single place: when the fd is invalid and isBpfLessKernel()
+reports that the kernel has no bpf(2) system call, return and leave the
+map invalid. All read/write helpers then return an error, which the
+callers already handle. On every kernel that has bpf() a missing map is
+still fatal, exactly as before.
+
+This is the native half of LineageOS-UL
+35b91cfa36b66f2b767f885bb387a596664ca482 "Support non-working BPF maps
+on old BPF-less kernel" (its BpfMap.h hunk) as well.
+---
+ bpf/headers/include/bpf/BpfMap.h | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/bpf/headers/include/bpf/BpfMap.h b/bpf/headers/include/bpf/BpfMap.h
+index 00a6e762d4..d40c872c4e 100644
+--- a/bpf/headers/include/bpf/BpfMap.h
++++ b/bpf/headers/include/bpf/BpfMap.h
+@@ -110,7 +110,13 @@ class BpfMapRO {
+ 
+   protected:
+     void abortOnMismatch(bool writable) const {
+-        if (!mMapFd.ok()) Abort(errno, "mMapFd %d is not valid", mMapFd.get());
++        if (!mMapFd.ok()) {
++            // A kernel without the bpf(2) system call has no maps at all: keep the object
++            // invalid (isValid() is false and every accessor returns an error) instead of
++            // killing the process. Any other kernel still aborts on a missing map.
++            if (isBpfLessKernel()) return;
++            Abort(errno, "mMapFd %d is not valid", mMapFd.get());
++        }
+         if (isAtLeastKernelVersion(4, 14)) {
+             int flags = bpfGetFdMapFlags(mMapFd);
+             if (flags < 0) Abort(errno, "bpfGetFdMapFlags fail: flags=%d", flags);

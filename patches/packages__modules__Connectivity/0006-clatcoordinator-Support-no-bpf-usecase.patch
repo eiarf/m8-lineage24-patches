@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: z3DD3r <z3dd3r@gmail.com>
+Date: Thu, 10 Dec 2026 19:25:25 +0000
+Subject: [PATCH] clatcoordinator: Support no-bpf usecase
+
+Ported from LineageOS-UL 40ee2f897009b98242eefa96d595681432cdf829 for
+Android 17.
+
+verifyClatPerms() runs when the ClatCoordinator JNI is registered, i.e.
+while system_server loads libservice-connectivity, and abort()s when
+/sys/fs/bpf, /sys/fs/bpf/net_shared or the clat programs/maps are missing
+or have unexpected attributes.
+
+The original change removed the "if (fatal) abort();" for everybody.
+What changed: the bpf part of the verification is now only skipped when
+isBpfLessKernel() reports that the kernel has no bpf(2) system call; the
+checks of the clatd binary stay fatal, and on kernels with bpf() the
+whole function behaves as before.
+---
+ .../com_android_server_connectivity_ClatCoordinator.cpp  | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/service/jni/com_android_server_connectivity_ClatCoordinator.cpp b/service/jni/com_android_server_connectivity_ClatCoordinator.cpp
+index 70991ebad3..933dd112cd 100644
+--- a/service/jni/com_android_server_connectivity_ClatCoordinator.cpp
++++ b/service/jni/com_android_server_connectivity_ClatCoordinator.cpp
+@@ -113,6 +113,15 @@ static void verifyClatPerms() {
+     // Clat BPF was only mainlined during T.
+     if (!modules::sdklevel::IsAtLeastT()) return;
+ 
++    // A kernel without the bpf(2) system call has neither bpffs nor the clat programs and
++    // maps, so there is nothing to verify below: clat then runs without bpf offload.
++    // Problems found above (the clatd binary itself) are still fatal.
++    if (bpf::isBpfLessKernel()) {
++        ALOGE("kernel has no bpf() system call: skipping clat bpf verification");
++        if (fatal) abort();
++        return;
++    }
++
+     V("/sys/fs/bpf", S_IFDIR|S_ISVTX|0777, ROOT, ROOT, "fs_bpf", DIR);
+ 
+     V("/sys/fs/bpf/net_shared", S_IFDIR|01777, ROOT, ROOT, "fs_bpf_net_shared", DIR);
