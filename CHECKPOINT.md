@@ -100,6 +100,13 @@ All public, checked without login 02:26 (`git ls-remote`, fresh clone of device 
 | 28 platform projects, 79 patches + manifests + apply script | https://github.com/eiarf/m8-lineage24-patches | main | b0987b9e989d974221d57889eaa40d37e4c31d3a (first commit) |
 Not published: side branch `m8-chargelimit-unused`, `m8-los24` original history of device/htc/m8, rescue sets/bundles, any zip, the 2 uncommitted build/soong server-local changes. Server work dir `<server>/m8_pub/` (bare repos with alternates, bundles); laptop `<laptop work dir>` (bundles + push script + clones).
 
+## 8. GApps follow-up (her orders 02:20 / 02:22, NO phone testing)
+- Analysis: `GAPPS_ANALYSIS_20261212.md`. One fix with a basis: **FIX-A** = helper zip `m8_gapps_helper_FIX-A_UNTESTED_20261212.zip`, 290,806 B, sha256 e54001ad8de1871217d73a2846e8d9838cb7952b0e95caed355f0357eeea7150 (flash before AND after MindTheGapps; no ROM change). Server simulation with BusyBox 1.22.1 passed. **UNTESTED ON THE PHONE.**
+- No new ROM was built: no ROM-side fix has a basis (apexd/kernel change = blind guess). user2 RELEASE stays the release candidate, untouched.
+- Files: VM `release/gapps_fixA/`; laptop `…\GAPPS_FIX_UNTESTED_20261212\FIX-A\` (8 files, hashes = VM); server `~/m8_gapps_fix/` (BusyBox 1.22.1 build + simulation, reproducible from `server_simulation.sh`).
+- Morning test plan + way back to vanilla: `GAPPS_TEST_PLAN_20261212.md`. Needs her decisions: data wipe yes/no, and her order per install.
+- Laptop shutdown ("setelah itu matikan laptop saya") is left to the main agent after its own check.
+
 ## Daftar centang selesai (FINISH_PLAN_20261211.md, disalin 2026-12-11 21:58 WIB)
 - [x] (a) boot Enforcing userdebug + daftar uji tetap + 0 crash 10 menit — SELESAI 22:22 WIB di r13 (sha256 0dc80264…064042de, boot acdf5f5e…); belum diuji tangan: suara didengar, jack, rekam video
 - [x] (b) build user + instal bersih + daftar uji — SELESAI 00:34 WIB Sabtu 2026-12-12 di `user2` (varian uji user2, sha256 dddde9f3…7c94691e; varian rilis 04f187a0…8a854270 belum pernah di-boot). Riwayat: selesai 23:45 di build `user` 1, dibuka lagi 23:49 (I91: Newtube/WebView menjatuhkan sistem), ditutup lagi sesudah perbaikan. Instal bersih + daftar uji penuh lulus di build `user` 1; di `user2` hanya Newtube/WebView + cek dasar yang diulang (tanpa wipe kedua). Belum diuji: suara, jack, rekam video, pairing Bluetooth

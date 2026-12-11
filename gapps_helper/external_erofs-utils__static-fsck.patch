@@ -1,0 +1,38 @@
+diff --git a/Android.bp b/Android.bp
+index 7ca293f..f98db51 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -233,3 +233,33 @@ cc_binary {
+     recovery: true,
+     stem: "fsck.erofs",
+ }
++
++// m8 [GAPPS2] TEMPORARY, uncommitted: static fsck.erofs for old recoveries (gapps_apexfix zip)
++cc_binary {
++    name: "fsck.erofs.static",
++    defaults: ["erofs-utils_export_defaults"],
++    cflags: ["-include erofs-utils-version.h"],
++    local_include_dirs: ["include"],
++    include_dirs: ["external/e2fsprogs/lib/"],
++    generated_headers: ["erofs-utils-version.h"],
++    static_executable: true,
++    srcs: [
++        "fsck/*.c",
++        "lib/*.c",
++    ],
++    exclude_srcs: [
++        "lib/compressor_libdeflate.c",
++        "lib/compressor_libzstd.c",
++    ],
++    static_libs: [
++        "libbase",
++        "libcutils",
++        "libext2_uuid",
++        "liblog",
++        "liblz4",
++        "libselinux",
++        "libpcre2",
++    ],
++    stl: "libc++_static",
++    installable: false,
++}

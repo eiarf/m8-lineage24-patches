@@ -1,0 +1,64 @@
+#!/sbin/sh
+# m8 GApps helper, FIX-A (TWRP 3.0.2-0 / kernel 3.4). Flash it TWICE:
+#   1st time BEFORE MindTheGapps 17 (arm): prepares the old recovery (in RAM only, gone after reboot)
+#   2nd time AFTER  MindTheGapps 17 (arm): turns the GMS APEX into a normal priv-app (convert.sh)
+# It decides by itself which of the two to do. Contains no Google file.
+OUTFD="/proc/self/fd/$2"; ZIP="$3"
+ui_print() { echo "ui_print $1" > "$OUTFD"; echo "ui_print" > "$OUTFD"; }
+T=/tmp/apexfix; rm -rf "$T"; mkdir -p "$T"
+ui_print "m8 GApps helper FIX-A (UNTESTED build 20261212)"
+
+# --- recovery preparation (RAM only) -------------------------------------------------------
+# a) MindTheGapps looks for /dev/block/bootdevice/by-name/system; TWRP 3.0.2-0 has no such link
+if [ ! -e /dev/block/bootdevice ]; then
+  for p in /dev/block/platform/msm_sdcc.1 /dev/block/platform/*; do
+    if [ -e "$p/by-name/system" ]; then ln -s "$p" /dev/block/bootdevice && ui_print "prep: bootdevice link -> $p"; break; fi
+  done
+fi
+# b) MindTheGapps runs `unzip -t`; the BusyBox 1.22 unzip of this recovery has no -t
+if ! unzip -t "$ZIP" >/dev/null 2>&1; then
+  BB=""; for b in /sbin/busybox /system/xbin/busybox; do [ -x "$b" ] && { BB="$b"; break; }; done
+  U=$(which unzip 2>/dev/null); [ -n "$U" ] || U=/sbin/unzip
+  if [ -n "$BB" ]; then
+    rm -f "$U"
+    cat > "$U" <<WRAP
+#!/sbin/sh
+# RAM-only wrapper written by the m8 GApps helper: adds "unzip -t <zip>" (test = read every entry)
+if [ "\$1" = "-t" ]; then shift; exec $BB unzip -p "\$@" > /dev/null; fi
+exec $BB unzip "\$@"
+WRAP
+    chmod 755 "$U"
+    if unzip -t "$ZIP" >/dev/null 2>&1; then ui_print "prep: unzip -t wrapper installed at $U"; else ui_print "prep: WARNING unzip -t still fails"; fi
+  else
+    ui_print "prep: WARNING no busybox found, cannot add unzip -t"
+  fi
+fi
+
+# --- find and mount system -------------------------------------------------------------------
+unzip -o "$ZIP" convert.sh fsck.erofs -d "$T" >/dev/null || { ui_print "apexfix: cannot unpack"; exit 1; }
+chmod 755 "$T/convert.sh" "$T/fsck.erofs"
+SYSDEV=""
+for d in /dev/block/bootdevice/by-name/system /dev/block/platform/msm_sdcc.1/by-name/system; do
+  if [ -e "$d" ]; then SYSDEV="$d"; break; fi
+done
+[ -n "$SYSDEV" ] || { ui_print "apexfix: system partition not found"; exit 1; }
+umount /system 2>/dev/null; umount /mnt/system 2>/dev/null; umount /system_root 2>/dev/null
+M=/mnt/apexfix_sys; mkdir -p "$M"
+mount -t ext4 -o ro "$SYSDEV" "$M" || { ui_print "apexfix: cannot mount $SYSDEV"; exit 1; }
+if [ -f "$M/system/build.prop" ]; then S="$M/system"; else S="$M"; fi
+if ! ls "$S"/product/apex/com.google.android.gmssystem*.apex >/dev/null 2>&1; then
+  DONE=""; [ -e "$S/product/priv-app/PrebuiltGmsCore" ] && DONE=1
+  umount "$M"; rm -rf "$T"
+  if [ -n "$DONE" ]; then ui_print "Already converted. Nothing to do."; exit 0; fi
+  ui_print "Step 1 of 2 done: recovery prepared."
+  ui_print "NOW install MindTheGapps-17.0.0-arm,"
+  ui_print "THEN install this zip once more. Do not reboot in between."
+  exit 0
+fi
+mount -o remount,rw "$M" || { umount "$M"; mount -t ext4 -o rw "$SYSDEV" "$M"; } || { ui_print "apexfix: cannot mount $SYSDEV read-write"; exit 1; }
+ui_print "Step 2 of 2: GMS APEX -> APK (kernel without EROFS)"
+OUT=$(sh "$T/convert.sh" "$S" "$T/fsck.erofs" /tmp 2>&1); RC=$?
+echo "$OUT" | while IFS= read -r l; do ui_print "$l"; done
+sync; umount "$M"; rm -rf "$T"
+[ $RC -eq 0 ] && ui_print "Finished. Wipe data if the ROM has already booted, then reboot."
+exit $RC

@@ -1,0 +1,8 @@
+gapps_apexfix - companion zip for MindTheGapps 17.0.0 (arm) on kernels without EROFS (HTC One M8, kernel 3.4.113).
+Contains NO Google files. It only re-arranges what the official MindTheGapps package already installed on /system.
+
+fsck.erofs = erofs-utils 1.8.3 (GPL-2.0+), statically linked ARMv7 build from the AOSP/LineageOS 24 tree:
+  source: https://android.googlesource.com/platform/external/erofs-utils (tree commit abbde14, upstream https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git tag v1.8.3)
+  build change: external_erofs-utils__static-fsck.patch (adds one static cc_binary; no source file changed)
+  linked against the tree's bionic and liblz4, libselinux, libpcre2, libcutils, libbase, liblog, libext2_uuid.
+convert.sh / update-binary: written for this project (own design, no upstream reference exists).

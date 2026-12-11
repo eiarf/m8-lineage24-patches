@@ -28,6 +28,8 @@ These five are forks of TARKZiM's `lineage-21.0` trees (XDA thread 4651894). The
 - `patches/FIXTURES.txt` — two symlinks the tree needs.
 - `PROJECTS_UPSTREAM.txt` — upstream URL and base commit of every patched project.
 - `apply_patches.sh` — applies everything; safe to run twice.
+- `CHECKPOINT.md` — project state notes (public copy).
+- `gapps_helper/` — UNTESTED GApps helper scripts + analysis (no Google files, no binaries).
 - `pinned_manifest.xml` — `repo manifest -r` of the build tree with the patched projects set back to their
   base commits and the five device repos pointed at the forks. Generated, never used for a sync.
 
@@ -55,8 +57,9 @@ expect your own adb public key at `device/htc/m8/security/adbkey_bringup.pub`; n
 - The release zip above was never booted in exactly that form. Its twin (same tree, plus an adb key and
   one USB property) was installed and tested on one phone: firmware 4.19.707.2, hboot 3.19, TWRP 3.0.2-0.
 - SELinux Enforcing, `user` build. No SIM was ever inserted: telephony is untested.
-- GApps do not work on this build (kernel 3.4 cannot mount the EROFS APEX that carries Play Services in
-  MindTheGapps 17).
+- GApps do not work on this build as-is (kernel 3.4 cannot mount the EROFS APEX that carries Play Services in
+  MindTheGapps 17). `gapps_helper/` holds the scripts of an experimental helper zip and the analysis;
+  it has NEVER been tested on a phone.
 - Rebuilding from this repo on another machine has not been tried.
 - The build server carried two uncommitted local changes in `build/soong` (a custom ninja path of the
   rented server). They are not part of the port and are not included.
