@@ -1,0 +1,83 @@
+// HTC One M8 (kernel 3.4, no EROFS): build-time replacement for the
+// MindTheGapps Android 17 "GMS system" APEX.
+//
+// The official vendor/gapps tree ships Google Play Services inside
+//   com.google.android.gmssystem.prodvic.apex   (EROFS payload)
+// which this kernel cannot mount. These rules take that APEX straight from
+// vendor/gapps (nothing from Google is stored here), read its payload with
+// the host fsck.erofs, and install the three files it contains as ordinary
+// /product files:
+//   priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk
+//   etc/permissions/privapp_allowlist_com.google.android.gmssystem.xml
+//   etc/sysconfig/preinstalled_packages_com.google.android.gmssystem.xml
+// Pinned to vendor/gapps 68db0aa20f6f5304f1c0689f447a9f76842f9f5d
+// (MindTheGapps-17.0.0-arm-20261127_104200); the APK hash is checked.
+
+soong_namespace {
+    imports: ["vendor/gapps/arm"],
+}
+
+// Payload offset inside the APEX zip: apex_payload.img is stored
+// (uncompressed) with its data starting at byte 8192.
+genrule {
+    name: "m8_gmscore_apk_from_apex",
+    srcs: [":com.google.android.gmssystem.prodvic.apex-genrule"],
+    tools: ["fsck.erofs"],
+    out: ["PrebuiltGmsCore.apk"],
+    cmd: "rm -rf $(genDir)/x && " +
+        "$(location fsck.erofs) --offset=8192 --extract=$(genDir)/x $(in) >/dev/null && " +
+        "cp $(genDir)/x/priv-app/PrebuiltGmsCoreVic@361800000/PrebuiltGmsCoreVic.apk $(out) && " +
+        "rm -rf $(genDir)/x && " +
+        "echo 'caf8489fed3ebad703cd4cf7c793da044acb06b6d1c0036113dd8d67b9f66d7e  $(out)' | sha256sum -c -",
+}
+
+genrule {
+    name: "m8_gmscore_privapp_allowlist_from_apex",
+    srcs: [":com.google.android.gmssystem.prodvic.apex-genrule"],
+    tools: ["fsck.erofs"],
+    out: ["privapp_allowlist_com.google.android.gmssystem.xml"],
+    cmd: "rm -rf $(genDir)/x && " +
+        "$(location fsck.erofs) --offset=8192 --extract=$(genDir)/x $(in) >/dev/null && " +
+        "cp $(genDir)/x/etc/permissions/privapp_allowlist_com.google.android.gmssystem.xml $(out) && " +
+        "rm -rf $(genDir)/x",
+}
+
+genrule {
+    name: "m8_gmscore_preinstalled_packages_from_apex",
+    srcs: [":com.google.android.gmssystem.prodvic.apex-genrule"],
+    tools: ["fsck.erofs"],
+    out: ["preinstalled_packages_com.google.android.gmssystem.xml"],
+    cmd: "rm -rf $(genDir)/x && " +
+        "$(location fsck.erofs) --offset=8192 --extract=$(genDir)/x $(in) >/dev/null && " +
+        "cp $(genDir)/x/etc/sysconfig/preinstalled_packages_com.google.android.gmssystem.xml $(out) && " +
+        "rm -rf $(genDir)/x",
+}
+
+android_app_import {
+    name: "PrebuiltGmsCore",
+    owner: "gapps",
+    apk: ":m8_gmscore_apk_from_apex",
+    preprocessed: true,
+    presigned: true,
+    dex_preopt: {
+        enabled: false,
+    },
+    privileged: true,
+    product_specific: true,
+}
+
+prebuilt_etc {
+    name: "m8_privapp_allowlist_com.google.android.gmssystem.xml",
+    src: ":m8_gmscore_privapp_allowlist_from_apex",
+    filename: "privapp_allowlist_com.google.android.gmssystem.xml",
+    relative_install_path: "permissions",
+    product_specific: true,
+}
+
+prebuilt_etc {
+    name: "m8_preinstalled_packages_com.google.android.gmssystem.xml",
+    src: ":m8_gmscore_preinstalled_packages_from_apex",
+    filename: "preinstalled_packages_com.google.android.gmssystem.xml",
+    relative_install_path: "sysconfig",
+    product_specific: true,
+}
