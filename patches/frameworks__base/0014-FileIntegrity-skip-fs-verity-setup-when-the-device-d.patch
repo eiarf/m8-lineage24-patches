@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Muse (for eiarf)" <eiarf@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 07:41:47 +0000
+Subject: [PATCH] FileIntegrity: skip fs-verity setup when the device does not
+ support it
+
+On devices launched before Android R (VerityUtils.isFsVeritySupported()
+is false; e.g. kernel 3.4) FS_IOC_ENABLE_VERITY can only fail with
+ENOTTY, and ResilientAtomicFile / AccessPersistence log an error with a
+full stack trace for every file they write. The files are written
+either way; the javadoc already says "if supported by the filesystem".
+Return early instead. No behaviour change on devices with fs-verity.
+
+Own design, using the existing AOSP gate isFsVeritySupported(). Same
+log lines reported on other legacy devices, e.g.
+https://xdaforums.com/t/official-lineageos-21-for-the-google-pixel-2.4649873/post-89658120
+
+Status: BUILD-TESTED ONLY, NOT TESTED ON A PHONE (2026-12-12).
+Change-Id: I13bb589ef682151326bd567a7a5d9ca814b458b7
+---
+ .../core/java/com/android/server/security/FileIntegrity.java | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/services/core/java/com/android/server/security/FileIntegrity.java b/services/core/java/com/android/server/security/FileIntegrity.java
+index b8f187e0ee3a..0432ac2e3302 100644
+--- a/services/core/java/com/android/server/security/FileIntegrity.java
++++ b/services/core/java/com/android/server/security/FileIntegrity.java
+@@ -63,6 +63,11 @@ public final class FileIntegrity {
+     @SystemApi(client = SystemApi.Client.SYSTEM_SERVER)
+     public static void setUpFsVerity(@NonNull ParcelFileDescriptor parcelFileDescriptor)
+             throws IOException {
++        if (!VerityUtils.isFsVeritySupported()) {
++            // Devices launched before Android R have no fs-verity in the kernel; the ioctl
++            // can only fail (ENOTTY) and every caller logs a stack trace for it.
++            return;
++        }
+         VerityUtils.setUpFsverity(parcelFileDescriptor.getFd());
+     }
+ }
+-- 
+2.43.0
+

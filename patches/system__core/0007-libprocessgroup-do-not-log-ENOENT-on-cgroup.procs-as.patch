@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Muse (for eiarf)" <eiarf@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 07:41:47 +0000
+Subject: [PATCH] libprocessgroup: do not log ENOENT on cgroup.procs as an
+ error
+
+sendSignalToProcessGroup() logs "Failed to open
+/sys/fs/cgroup/.../cgroup.procs: No such file or directory" at ERROR,
+although its own comment calls ENOENT the expected case. On kernels
+without a cgroup v2 process hierarchy (3.4) the file never exists, so
+the line repeats for every process group that is killed. Log ENOENT at
+DEBUG; other errors stay at ERROR. The fallback kill(-pid) is unchanged.
+
+Own design (no upstream reference found).
+Status: BUILD-TESTED ONLY, NOT TESTED ON A PHONE (2026-12-12).
+
+Change-Id: I0974e0810ec4576bf218aad16a3c65d2bb951a78
+---
+ libprocessgroup/processgroup.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/libprocessgroup/processgroup.cpp b/libprocessgroup/processgroup.cpp
+index 4061cd5e9..6b7f3634a 100644
+--- a/libprocessgroup/processgroup.cpp
++++ b/libprocessgroup/processgroup.cpp
+@@ -451,7 +451,10 @@ bool sendSignalToProcessGroup(uid_t uid, pid_t initialPid, int signal) {
+             // This should only happen if the cgroup has already been removed with a successful call
+             // to killProcessGroup. Callers should only retry sendSignalToProcessGroup or
+             // killProcessGroup calls if they fail without ENOENT.
+-            PLOG(ERROR) << "Failed to open " << procsfilepath;
++            // ENOENT is the expected case named above (and the only case on kernels without
++            // a cgroup v2 process hierarchy); keep ERROR for everything else.
++            PLOG(errno == ENOENT ? ::android::base::DEBUG : ::android::base::ERROR)
++                    << "Failed to open " << procsfilepath;
+             kill(-initialPid, signal);
+             return false;
+         }
+-- 
+2.43.0
+

@@ -14,7 +14,7 @@ The port was written with heavy LLM assistance. Read "Status" before relying on 
 | `device/htc/m8` | https://github.com/eiarf/android_device_htc_m8 | `lineage-24.0` | `22e84ab66b7a1c4cab43b2b35cd57cb270355115` = the build above; branch head is now `e02c5a465b186796d66294c9ac6c59b2c2cfb837` (adds only the optional `M8_WITH_GAPPS` switch, off by default) |
 | `device/htc/m8-common` | https://github.com/eiarf/android_device_htc_m8-common | `lineage-24.0` | `bf0c8999f284d20e2fa8a90bf1b86e0bdacaab37` |
 | `device/htc/msm8974-common` | https://github.com/eiarf/android_device_htc_msm8974-common | `lineage-24.0` | `563cffb4870fac850f1163070bb111ad909ac6e5` |
-| `kernel/htc/msm8974` (3.4.113, GPL) | https://github.com/eiarf/android_kernel_htc_msm8974 | `lineage-24.0` | `ce1781bcbfc53c72775ccaf4e4acd47f8af65097` |
+| `kernel/htc/msm8974` (3.4.113, GPL) | https://github.com/eiarf/android_kernel_htc_msm8974 | `lineage-24.0` | `ce1781bcbfc53c72775ccaf4e4acd47f8af65097` = the build above; branch head is now `2f0b4054cfb76e6d2586ab8c0e23f552631d22a5` (adds one UNTESTED `spi_qsd` fix, see "user3" below) |
 | `vendor/htc` (unchanged) | https://github.com/eiarf/proprietary_vendor_htc | `lineage-24.0` | `0b4a15c042f8af8c7509906ec92a0c49f291b4ee` |
 
 These five are forks of TARKZiM's `lineage-21.0` trees (XDA thread 4651894). The other 28 changed projects
@@ -23,7 +23,7 @@ These five are forks of TARKZiM's `lineage-21.0` trees (XDA thread 4651894). The
 ## Contents
 
 - `local_manifests/m8.xml` — local manifest (the five forks above + legacy MSM8974 HALs).
-- `patches/<project>/*.patch` — 79 patches for 28 projects, `git format-patch` output.
+- `patches/<project>/*.patch` — 81 patches for 28 projects, `git format-patch` output. 79 of them are the tested `user2` build; `frameworks__base/0014` and `system__core/0007` are the UNTESTED `user3` additions.
 - `patches/PROJECTS.txt` — `<project path> <base commit> <patch count>`.
 - `patches/FIXTURES.txt` — two symlinks the tree needs.
 - `PROJECTS_UPSTREAM.txt` — upstream URL and base commit of every patched project.
@@ -65,6 +65,11 @@ expect your own adb public key at `device/htc/m8/security/adbkey_bringup.pub`; n
   it has NEVER been tested on a phone.
 - A variant with Google apps built in was built on 2026-12-12 (`gapps_builtin/`). It has NEVER been booted
   on a phone; whether Play Services runs on this kernel is unknown.
+- **`user3` (2026-12-12, UNTESTED, never booted on a phone)** = `user2` + three small changes: the kernel commit
+  `2f0b4054` (`spi_qsd`: do not resume a SPI bus whose resources could not be taken; suspected cause of the
+  once-per-boot "L2 Error" line, not proven), `frameworks__base/0014` (no fs-verity setup attempt on devices
+  without fs-verity) and `system__core/0007` (ENOENT on `cgroup.procs` logged at debug level). To rebuild
+  exactly `user2`, check the kernel out at `ce1781bc` and leave those two patches out. See `CHECKPOINT.md` section 11.
 - Rebuilding from this repo on another machine has not been tried.
 - The build server carried two uncommitted local changes in `build/soong` (a custom ninja path of the
   rented server). They are not part of the port and are not included.
