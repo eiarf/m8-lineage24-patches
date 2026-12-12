@@ -21,8 +21,10 @@ Everything else is the unchanged MindTheGapps package list.
    git -C vendor/gapps checkout 68db0aa20f6f5304f1c0689f447a9f76842f9f5d
    ```
 3. `mkdir -p vendor/m8-gapps && cp gapps_builtin/vendor_m8-gapps/* vendor/m8-gapps/`
-4. In `device/htc/m8`: `git am device_htc_m8__0001-optional-variant-with-Google-apps-built-in.patch`
-   (adds one `ifeq ($(M8_WITH_GAPPS),true)` block to `lineage_m8.mk`).
+4. `device/htc/m8`: nothing to do if you use the fork's `lineage-24.0` branch at or after commit
+   `e02c5a465b186796d66294c9ac6c59b2c2cfb837`, which already has the switch (one
+   `ifeq ($(M8_WITH_GAPPS),true)` block in `lineage_m8.mk`). On an older checkout:
+   `git am device_htc_m8__0001-optional-variant-with-Google-apps-built-in.patch`.
 5. `export M8_WITH_GAPPS=true`, then `lunch lineage_m8-cp2a-user` and `m bacon`.
    Without the variable the build is the vanilla ROM, unchanged.
 

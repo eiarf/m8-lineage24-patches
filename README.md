@@ -11,7 +11,7 @@ The port was written with heavy LLM assistance. Read "Status" before relying on 
 
 | Path in the tree | Repo | Branch | Commit |
 |---|---|---|---|
-| `device/htc/m8` | https://github.com/eiarf/android_device_htc_m8 | `lineage-24.0` | `22e84ab66b7a1c4cab43b2b35cd57cb270355115` |
+| `device/htc/m8` | https://github.com/eiarf/android_device_htc_m8 | `lineage-24.0` | `22e84ab66b7a1c4cab43b2b35cd57cb270355115` = the build above; branch head is now `e02c5a465b186796d66294c9ac6c59b2c2cfb837` (adds only the optional `M8_WITH_GAPPS` switch, off by default) |
 | `device/htc/m8-common` | https://github.com/eiarf/android_device_htc_m8-common | `lineage-24.0` | `bf0c8999f284d20e2fa8a90bf1b86e0bdacaab37` |
 | `device/htc/msm8974-common` | https://github.com/eiarf/android_device_htc_msm8974-common | `lineage-24.0` | `563cffb4870fac850f1163070bb111ad909ac6e5` |
 | `kernel/htc/msm8974` (3.4.113, GPL) | https://github.com/eiarf/android_kernel_htc_msm8974 | `lineage-24.0` | `ce1781bcbfc53c72775ccaf4e4acd47f8af65097` |
@@ -30,6 +30,8 @@ These five are forks of TARKZiM's `lineage-21.0` trees (XDA thread 4651894). The
 - `apply_patches.sh` — applies everything; safe to run twice.
 - `CHECKPOINT.md` — project state notes (public copy).
 - `gapps_helper/` — UNTESTED GApps helper scripts + analysis (no Google files, no binaries).
+- `gapps_builtin/` — UNTESTED recipe for an optional variant with Google apps built in at build time
+  (two build files; no Google files, no zips).
 - `pinned_manifest.xml` — `repo manifest -r` of the build tree with the patched projects set back to their
   base commits and the five device repos pointed at the forks. Generated, never used for a sync.
 
@@ -48,8 +50,9 @@ m bacon
 The patches were made on the base commits in `PROJECTS.txt` (LineageOS `lineage-24.0` as synced on
 2026-12-10). On a newer sync some may need a rebase; `pinned_manifest.xml` records the exact revisions.
 
-Build switches in the device trees (both off by default = the release build):
-`M8_BRINGUP=true` (userdebug bring-up extras) and `M8_OWNER_TEST=true` (adb key on a user build). Both
+Build switches in the device trees (all off by default = the release build):
+`M8_BRINGUP=true` (userdebug bring-up extras), `M8_OWNER_TEST=true` (adb key on a user build) and
+`M8_WITH_GAPPS=true` (Google apps built in, see `gapps_builtin/`; UNTESTED). The first two
 expect your own adb public key at `device/htc/m8/security/adbkey_bringup.pub`; no key is in the repos.
 
 ## Status
@@ -60,6 +63,8 @@ expect your own adb public key at `device/htc/m8/security/adbkey_bringup.pub`; n
 - GApps do not work on this build as-is (kernel 3.4 cannot mount the EROFS APEX that carries Play Services in
   MindTheGapps 17). `gapps_helper/` holds the scripts of an experimental helper zip and the analysis;
   it has NEVER been tested on a phone.
+- A variant with Google apps built in was built on 2026-12-12 (`gapps_builtin/`). It has NEVER been booted
+  on a phone; whether Play Services runs on this kernel is unknown.
 - Rebuilding from this repo on another machine has not been tried.
 - The build server carried two uncommitted local changes in `build/soong` (a custom ninja path of the
   rented server). They are not part of the port and are not included.

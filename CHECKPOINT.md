@@ -2,13 +2,13 @@
 
 # CHECKPOINT — HTC One M8 `m8` (LineageOS 24.0 / Android 17) [HOT_STATE]
 ```yaml
-UPDATED: "2026-12-12 02:35 WIB (Sat)"  # sections 1-6 describe the state at 00:45; GApps test result 01:23-01:39 = ISSUES I88; 02:10 she chose release WITHOUT Google; 02:16 sources published (section 7); 02:20/02:22 GApps reopened as analysis + UNTESTED fix builds, phone not touched
+UPDATED: "2026-12-12 14:25 WIB (Sat)"  # sections 1-6 = state at 00:45 (history); section 7 sources; section 8 FIX-A; section 9 = ROM with Google BUILT IN (her order 12:41), finished 13:14, built + on laptop, UNTESTED, phone not touched; section 10 = source push of 14:08. Time stamp of the previous edit was written as 13:20 by mistake; the real time was 13:14.
 PHASE: 3   # booted to UI; `user` build 2 (WebView fix), SELinux Enforcing; FINISH_PLAN stage 4 (GApps test, rescue, XDA draft)
 ACTIVE_ROLE: "BUILDER, no more ROM builds allowed (budget used: r13 + one fix round = user2). Last ROM steps: 102_user_ownertest_fix rc=0 23:59:02-00:10:40, 103_user_release_fix (m installclean && m bacon) rc=0 00:11:17-00:17:31. Steps 100 (rc=1) / 101 (rc=0) = one small module fsck.erofs.static for the GApps companion zip, not ROM builds. No build running at 00:37."
-PHONE_NOW: "LOS24/A17 `user` build 2, OWNER-TEST variant (…-m8-user2-OWNERTEST-NOASSERT.zip), SELinux ENFORCING from boot, ro.build.type=user. Installed Sat 2026-12-12 00:20:12-00:21:23 via TWRP 3.0.2-0 WITHOUT wipe over user build 1 (zip hash laptop = phone); boot completed in 41 s. Data = the clean install of Fri 23:09-23:20 (Format Data) plus restored /sdcard backup (15 files in DCIM/Camera, music present) and Newtube. Wi-Fi connected to a WPA network with internet since 23:49. NO adb root on user -> 80% charge limit NOT set; no dmesg. Newtube login still gone (needs the owner); it plays without login."
+PHONE_NOW: "Last read Sat 2026-12-12 12:35 WIB (recovery log, read-only): phone in TWRP 3.0.2-0 after the owner's own session ~12:00-12:35: Format Data done by her (internal storage empty; her photos/music exist only in the laptop backup sdcard_backup_20261212_0125), an 853,311,716 B vanilla ROM zip installed OK (size = user2 OWNERTEST-NOASSERT; file name not in the log), two GApps zips failed before writing anything (no Google files on /system). NOT booted since. Not touched by Muse since 12:35; power state unknown (she was advised to switch it off before leaving). Before that session it ran user2 OWNERTEST-NOASSERT, Enforcing (installed 00:20, see section 1)."
 DEVICE_FACTS: "TWRP 3.0.2-0 (keep); hboot 3.19.0.0000; radio 1.25.21331147A1.06G; firmware 4.19.707.2; CID HTC__044; MID 0P6B11000; kernel 3.4.113; NO SIM inserted (her statement 18:25)"
 BUILD_TYPE: "user, test-keys, ro.debuggable=0, lunch lineage_m8-cp2a-user. Two variants from the same tree: RELEASE (no env; no adb key, no usb.config prop) and OWNER-TEST (M8_OWNER_TEST=true: laptop adb key in /product/etc/security/adb_keys + persist.sys.usb.config=adb). Camera shim default ON in both (persist.camera.hal1.camera2shim=true). user build 2 = user build 1 + ONE commit: frameworks/base 2708ad06ffb0 (I91)."
-RUNNING_SYSTEM_MATCHES_ZIP: "YES = …-m8-user2-OWNERTEST-NOASSERT.zip dddde9f33aa913b77e550cb0aec532c9bf361f82a1a60526c5adfe5a7c94691e (853,311,716 B). boot.img in all three user2 zips: 776bd34c8061540c99856edee30af0c2957ade8c5cc91d2c55ac82d0b1e812ea (same as user build 1). Zip + boot + updater-script hashes re-measured on the server 00:37-00:39."
+RUNNING_SYSTEM_MATCHES_ZIP: "UNKNOWN since 12:35 (see PHONE_NOW: a vanilla zip of 853,311,716 B was installed by her and never booted). Last proven match: …-m8-user2-OWNERTEST-NOASSERT.zip dddde9f33aa913b77e550cb0aec532c9bf361f82a1a60526c5adfe5a7c94691e (853,311,716 B), installed 00:20. boot.img in all three user2 zips and all three user2-GAPPS zips: 776bd34c8061540c99856edee30af0c2957ade8c5cc91d2c55ac82d0b1e812ea."
 FINISH_PLAN: "FINISH_PLAN_20261211.md: scope FROZEN, fixed test list. Checklist at the end of this file: (a) DONE 22:22 on r13; (b) DONE 00:34 on user2 (reopened 23:49 by I91, closed again); (c) GApps pending (package ready, not tested on the phone); (d) rescue in progress (user2 set on the laptop 00:40)."
 DECISIONS_OWNER:
   - "18:25 server rental NOT extended (ends Sat 2026-12-12 21:49 WIB). No SIM -> do not work on RIL/SIM."
@@ -22,13 +22,13 @@ CRITICAL_DO_NOT_DO:
   - "Only system/boot of the M8 through TWRP. Never firmware/recovery/hboot/radio/protected partitions. Never flash the build's recovery.img (it is an entry inside every zip; the updater-script does not flash it)."
   - "Announce every reboot/install in PROGRESS_LOG before doing it; install gate first (zip hash laptop = server, updater = system+boot only, battery >= 60%, rollback zip on laptop verified, logs saved)."
   - "TWRP 3.0.2-0 over adb: ONE command per step, each with a timeout. `twrp wipe cache` after `twrp wipe data` hung (23:11-23:22). Never `twrp format data`."
-  - "BUILD BUDGET USED UP: r13 + the single allowed fix round (user2). NO MORE BUILDS."
+  - "BUILD BUDGET USED UP: r13 + user2 + (her order Sat 12:41) the two GApps-built-in builds 105/106. NO MORE BUILDS. Server ends Sat 21:49 WIB."
   - "No new fixes outside the FINISH_PLAN list unless a core feature breaks. 3 failed attempts per item -> stop, ESCALATION.md, move on. References first; say when something is a guess."
   - "Charge-limit code must not enter the build or the patch export: commit 58eb756 stays on side branch `m8-chargelimit-unused` of device/htc/msm8974-common."
   - "NEVER publish: the OWNERTEST / OWNERTEST-NOASSERT zips, any NOASSERT zip, the userdebug zips, m8-los24 history, the rescue sets/bundles/patch exports (her laptop adb key is in them). The only publishable zip is …-m8-user2-RELEASE.zip (laptop folder RELEASE_CANDIDATE). The user build 1 RELEASE zip (6fc7861f…5684576f, bug I91) must NOT be published (laptop folder SUPERSEDED_DO_NOT_PUBLISH). Source: only from `m8-publish` (RELEASE_HYGIENE_20261211.md)."
   - "Never open the test app com.android.camera2 on the phone; test only in LineageOS Camera."
   - "Never logcat -c before saving. Never adb kill-server. Laptop: no sleep/shutdown/lock, no alarm/noise without warning her, install nothing, big files never through the VM."
-  - "Do not delete: Newtube, her files in /sdcard/Music, her DCIM files (restored 23:40; backup stays on the laptop in sdcard_backup_20261211_2240)."
+  - "Do not delete: Newtube (io.github.aleixrodriala.arc), her files in /sdcard/Music, her DCIM files (restored 23:40; backup stays on the laptop in sdcard_backup_20261211_2240)."
   - "No Ultra-Legacy-Hippeastrum code, no bacon MediaFire .rar, no rINanDO galaxys2 patches. Allowed references: R11_BRIEF.md."
   - "Server: one build at a time (~/BUILD_QUEUE.md, BUILD_LOCK), never touch evox17 trees, delete nothing."
 ```
@@ -105,7 +105,28 @@ Not published: side branch `m8-chargelimit-unused`, `m8-los24` original history 
 - No new ROM was built: no ROM-side fix has a basis (apexd/kernel change = blind guess). user2 RELEASE stays the release candidate, untouched.
 - Files: VM `release/gapps_fixA/`; laptop `…\GAPPS_FIX_UNTESTED_20261212\FIX-A\` (8 files, hashes = VM); server `~/m8_gapps_fix/` (BusyBox 1.22.1 build + simulation, reproducible from `server_simulation.sh`).
 - Morning test plan + way back to vanilla: `GAPPS_TEST_PLAN_20261212.md`. Needs her decisions: data wipe yes/no, and her order per install.
+- Patch repo `eiarf/m8-lineage24-patches` main = a1c8a76a80083570e80b1dc9a48dcc81724c9d74 (3 commits: patch set b0987b9, checkpoint 6f5406c, helper scripts + analysis a1c8a76); public copy of this checkpoint is `CHECKPOINT.md` there (serial/paths removed). The helper zip and fsck.erofs binary are NOT in the repo.
 - Laptop shutdown ("setelah itu matikan laptop saya") is left to the main agent after its own check.
+
+## 9. ROM with Google built in (her order Sat 2026-12-12 12:41: build on the server, WITHOUT the phone; 12:42: do NOT shut down the laptop)
+- Detail + sources + static evidence: `GAPPS_BUILTIN_20261212.md`. Test plan for Sun 13 Dec: `GAPPS_BUILTIN_TEST_PLAN_20261212.md`. **UNTESTED: never booted.**
+- Design: official MindTheGapps inline tree `vendor/gapps` @ 68db0aa2 + own layer `vendor/m8-gapps` (59a3d6d) that unpacks the EROFS GMS APEX at build time and installs Play Services as plain `/product/priv-app/PrebuiltGmsCore`; switch `M8_WITH_GAPPS=true` (device/htc/m8 a8fc01c on m8-los24), default off = vanilla unchanged. Nothing else differs from user2.
+- Builds: 104 `m nothing` rc=0 12:54; 105 RELEASE+Google rc=0 12:54-13:00; 106 OWNERTEST+Google rc=0 13:01-13:07. No fix round needed.
+- Zips, laptop `…\GAPPS_BUILTIN_UNTESTED_20261212\` (hash laptop = server; web copies deleted 13:11):
+  - `lineage-24.0-20261212-UNOFFICIAL-m8-user2-GAPPS-RELEASE.zip` 1,156,068,414 B b895cb18b530706b0210fe2988c23dcdb925aea57fc3000bbaca474fc3690154 (assert; no key; publishable only after a phone test and her decision)
+  - `…-GAPPS-RELEASE-NOASSERT.zip` 1,156,068,268 B d260ef1ddcda80712d62f93db3544099f91ffd270d8b63984e552ad37b38cf28 (no key; not for publishing)
+  - `…-GAPPS-OWNERTEST-NOASSERT.zip` 1,155,801,539 B 6c8160ea9cad89fd8b36e98f6a055bb8bdb5db2f167957dff5f68cf20ee0350d (laptop key + adb at boot; for her phone; NEVER publish)
+- Static evidence: vs user2 tree ADDED 39 Google files / REMOVED 0 / CHANGED 7 build.prop (dates only); boot.img in zips = 776bd34c… (same as user2); /system free 96,727,040 B; 0 Google APEX; privileged-permission allowlists 0 missing; all Google native libs armeabi-v7a.
+- Rescue: laptop `…\GAPPS_BUILTIN_UNTESTED_20261212\rescue\` + VM `release/gapps_builtin/` (tgz sha256 810781c3…85bdfa9e: layer files, bundle, 2 patches, logs 104-106, file lists, scripts). `vendor/gapps` itself is not rescued (public repo, pinned commit; same files as the MindTheGapps zip in laptop `gapps\`).
+- GitHub: `eiarf/m8-lineage24-patches` main = 54e0cb9e3920e6ac69d511903346f8240116741e (adds `gapps_builtin/`: README, Android.bp, m8-gapps.mk, device patch; no Google files/zips/keys; checked from outside 13:12). Device fork not changed at that time (changed 14:13, section 10).
+- Next: phone test only with her (Sun 13 Dec), her order per install; way back = `r4\…user2-OWNERTEST-NOASSERT.zip` + Format Data.
+
+## 10. Source push of Sat 2026-12-12 14:08 (her order: push the latest changes + the checkpoint)
+- Compared 14:10 the server tree with GitHub for every changed project: the 28 platform projects have the same HEADs as the published patch set (0 new commits); device/htc/m8-common, device/htc/msm8974-common, kernel/htc/msm8974 have the same tree hashes as the forks; vendor/htc unchanged. ONLY difference: device/htc/m8 `a8fc01c` (switch `M8_WITH_GAPPS`, 7 lines in `lineage_m8.mk`). `vendor/m8-gapps` (59a3d6d) was already in the patch repo as `gapps_builtin/` since 13:12.
+- Pushed 14:13 without force: https://github.com/eiarf/android_device_htc_m8 `lineage-24.0` = e02c5a465b186796d66294c9ac6c59b2c2cfb837 (one new commit on top of 22e84ab; tree 5605b77f… = the server build tree a8fc01c, byte-identical). Checked from outside 14:14: 0 key lines in the history, no `security/` dir, no binaries.
+- Patch repo `eiarf/m8-lineage24-patches` main: public checkpoint + README updated in the same round (commit: see `git log` there).
+- Still not published (on purpose): every zip, `vendor/gapps` (Google files), rescue sets/bundles, `m8-los24` original history, side branch `m8-chargelimit-unused`, the 2 uncommitted build/soong server-local changes, CHECKPOINT_HISTORY.md. XDA not posted.
+- Server rental ends Sat 2026-12-12 21:49 WIB, not extended: source tree + out/ go with it; a fix after the phone test needs another build machine. Phone test of the Google variant: only with her, Sun 13 Dec.
 
 ## Daftar centang selesai (FINISH_PLAN_20261211.md, disalin 2026-12-11 21:58 WIB)
 - [x] (a) boot Enforcing userdebug + daftar uji tetap + 0 crash 10 menit — SELESAI 22:22 WIB di r13 (sha256 0dc80264…064042de, boot acdf5f5e…); belum diuji tangan: suara didengar, jack, rekam video
